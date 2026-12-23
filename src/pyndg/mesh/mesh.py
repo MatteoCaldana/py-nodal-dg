@@ -405,7 +405,7 @@ def compute_inradius(v, e2v):
 
 
 class Mesh:
-    def __init__(self, vxyz, e2v, b_faces, per_b2b, per_bf2f):
+    def __init__(self, vxyz, e2v, b_faces=None, per_b2b=None, per_bf2f=None):
         self.vxyz = vxyz
         self.K = e2v.shape[0]
         self.Nv = vxyz.shape[0]
@@ -429,7 +429,8 @@ class Mesh:
         print(f"   Building connectivity edges map...")
         self._build_connectivity_edges_map()
         print("   Reordering cells to minimize bandwidth...")
-        reorder_cells(self.connectivity_edges, self.K)
+        _perm = reorder_cells(self.connectivity_edges, self.K)
+        print("   [WARNING] Permutation is discarted")
         print("   Computing inradius...")
         self._compute_inradius()
 

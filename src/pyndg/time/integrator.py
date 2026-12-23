@@ -1,6 +1,4 @@
-import jax
 import jax.numpy as jnp
-from functools import partial
 
 import pyndg.backend as bkd
 
@@ -52,11 +50,32 @@ _C_LS54 = jnp.array(
 
 def ls54(u, time, dt, f, postproc=lambda x: x):
     v = jnp.zeros_like(u)
-    for i in range(5):
-        stage_time = time + _C_LS54[i] * dt
-        y = f(u, stage_time)
-        v = _A_LS54[i] * v + dt * y
-        u = postproc(u + _B_LS54[i] * v)
+
+    # Stage 0
+    y0 = f(u, time + _C_LS54[0] * dt)
+    v = _A_LS54[0] * v + dt * y0
+    u = postproc(u + _B_LS54[0] * v)
+
+    # Stage 1
+    y1 = f(u, time + _C_LS54[1] * dt)
+    v = _A_LS54[1] * v + dt * y1
+    u = postproc(u + _B_LS54[1] * v)
+
+    # Stage 2
+    y2 = f(u, time + _C_LS54[2] * dt)
+    v = _A_LS54[2] * v + dt * y2
+    u = postproc(u + _B_LS54[2] * v)
+
+    # Stage 3
+    y3 = f(u, time + _C_LS54[3] * dt)
+    v = _A_LS54[3] * v + dt * y3
+    u = postproc(u + _B_LS54[3] * v)
+
+    # Stage 4
+    y4 = f(u, time + _C_LS54[4] * dt)
+    v = _A_LS54[4] * v + dt * y4
+    u = postproc(u + _B_LS54[4] * v)
+
     return u
 
 

@@ -69,14 +69,24 @@ def _gmsh_extractor_callback(surface):
 
 
 def generate_rectangular_mesh(
-    length: float, height: float, n: int, structured: bool = False
+    length: float, height: float, n: int = -1, lc=None, structured: bool = False
 ):
+    if n == -1:
+        assert lc is not None, "Characteristic length must be set"
+    else:
+        assert lc is None, "Cannot set characteristic length if 'n' is set"
+
+    if lc is None:
+        assert n > 0, f"Number of edges per side must be set > 0 n={n}"
+
     gmsh.initialize()
     gmsh.model.add("Rectangle")
 
     L, H, n = length, height, n
-    # Characteristic length for unstructured mode
-    lc = (L**2 + H**2) ** 0.5 / (n - 1) / 2**0.5
+
+    if lc is None:
+        # Characteristic length for unstructured mode
+        lc = (L**2 + H**2) ** 0.5 / (n - 1) / 2**0.5
 
     # --- 1. Geometry definition ---
     p1 = gmsh.model.geo.addPoint(0, 0, 0, lc)
@@ -94,6 +104,7 @@ def generate_rectangular_mesh(
 
     # --- 2. Apply Mesh Strategy ---
     if structured:
+        assert n > 0, "Number of edges per side must be set"
         # Force a regular grid split into triangles
         for line in [l1, l2, l3, l4]:
             gmsh.model.geo.mesh.setTransfiniteCurve(line, n)
@@ -125,3 +136,66 @@ def generate_mesh_1d(xmin, xmax, K, mesh_per):
         VX[1:-1] += pert
     hK = VX[1:] - VX[:-1]
     return Nv, VX, hK
+
+
+def generate_box_mesh(
+    H: float, L: float, W: float, n: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Generate a conforming tetrahedral mesh of an [0, H] x [0, L] x [0, W] box
+    using the standard 6-tetrahedra (Kuhn/Freudenthal) subdivision per cell.
+
+    Parameters
+    ----------
+    H, L, W : float
+        Dimensions along x, y, and z.
+    n : int
+        Number of uniform subdivisions along each side (n >= 1).
+
+    Returns
+    -------
+    e2v : np.ndarray, shape (6 * n**3, 4), dtype=np.int64
+        Element-to-vertex connectivity array (positively oriented tets).
+    vxy : np.ndarray, shape ((n + 1)**3, 3), dtype=np.float64
+        Vertex coordinates array.
+    """
+    if n < 1:
+        raise ValueError("n must be at least 1.")
+
+    # 1. Generate grid vertices in (i, j, k) order: idx = (i * (n + 1) + j) * (n + 1) + k
+    xs = np.linspace(0.0, H, n + 1)
+    ys = np.linspace(0.0, L, n + 1)
+    zs = np.linspace(0.0, W, n + 1)
+    grid_x, grid_y, grid_z = np.meshgrid(xs, ys, zs, indexing="ij")
+    vxyz = np.column_stack([grid_x.ravel(), grid_y.ravel(), grid_z.ravel()])
+
+    # 2. Corner vertex indices for all n^3 hexahedral cells
+    stride = n + 1
+    i = np.arange(n)[:, None, None]
+    j = np.arange(n)[None, :, None]
+    k = np.arange(n)[None, None, :]
+
+    def vid(di: int, dj: int, dk: int) -> np.ndarray:
+        return ((i + di) * stride + (j + dj)) * stride + (k + dk)
+
+    v000 = vid(0, 0, 0)
+    v100 = vid(1, 0, 0)
+    v010 = vid(0, 1, 0)
+    v110 = vid(1, 1, 0)
+    v001 = vid(0, 0, 1)
+    v101 = vid(1, 0, 1)
+    v011 = vid(0, 1, 1)
+    v111 = vid(1, 1, 1)
+
+    # 3. Standard 6-tet split along the v000 -> v111 diagonal (oriented for det > 0)
+    tets_6 = [
+        np.stack([v000, v100, v110, v111], axis=-1),
+        np.stack([v000, v100, v111, v101], axis=-1),
+        np.stack([v000, v010, v111, v110], axis=-1),
+        np.stack([v000, v010, v011, v111], axis=-1),
+        np.stack([v000, v001, v101, v111], axis=-1),
+        np.stack([v000, v001, v111, v011], axis=-1),
+    ]
+
+    # Interleave per cell so cell c owns elements [6*c : 6*(c+1)]
+    e2v = np.stack(tets_6, axis=3).reshape(-1, 4).astype(np.int64)
+    return vxyz, e2v
