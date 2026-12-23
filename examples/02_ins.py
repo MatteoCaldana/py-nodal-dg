@@ -14,8 +14,6 @@ from pyndg.physics.ins import _SPLITTING_COEFFS, IncompressibleNavierStokes
 from pyndg.mesh.bc import BC
 from pyndg.utils.plot import plot_2d
 
-PATH = "/home/matteo/Documents/nodal-dg/Codes1.1/"
-
 
 class State:
     def __init__(self, data):

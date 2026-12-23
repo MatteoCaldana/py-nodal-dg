@@ -256,7 +256,7 @@ if __name__ == "__main__":
         axs[1, 0].set_title("Energy")
         axs[1, 1].set_title("Pressure")
         axs[1, 2].set_title("Velocity magnitude")
-        plot_2d(meshops, jnp.log(q.rho), ax=axs[0, 0])
+        plot_2d(meshops, q.rho, ax=axs[0, 0])
         plot_2d(meshops, q.rhou[0], ax=axs[0, 1])
         plot_2d(meshops, q.rhou[1], ax=axs[0, 2])
         plot_2d(meshops, q.E, ax=axs[1, 0])
@@ -267,7 +267,7 @@ if __name__ == "__main__":
 
     plot(q)
 
-    for tstep in range(1, 10000):
+    for tstep in range(1, 1000):
         if tstep % 100 == 0:
             print(f"Time step {tstep}")
 
