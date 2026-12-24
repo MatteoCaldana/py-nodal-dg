@@ -1,31 +1,40 @@
-from pyndg.ops.meshops import MeshOps
+"""Poisson DG benchmarks: block assembly kernels, mat-vec kernels and linear solvers.
+
+All of them use the same problem.
+
+Correctness reference: ``Poisson.assemble()`` (``problem.stiff_mat``).
+Global dof numbering: ``element * Np + local_node``.
+"""
+
+import time
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import scipy.sparse
+import scipy.sparse.linalg
+from jax.experimental import sparse as jsparse
+
+from pyndg.mesh import Mesh
 from pyndg.mesh.bc import BC
+from pyndg.mesh.generate import generate_box_mesh
+from pyndg.ops.meshops import MeshOps
 from pyndg.physics.poisson import (
     Poisson,
     block_assemble_kernel,
     block_assemble_kernel_v2,
     block_assemble_kernel_v3,
     block_assemble_kernel_v4,
-    matvec_vmap,
-    matvec_segment,
+    make_matfree,
+    matvec_cells,
     matvec_fori,
+    matvec_free,
+    matvec_rows,
+    matvec_segment,
+    matvec_vmap,
     to_cell_blocks,
     to_row_blocks,
-    matvec_cells,
-    matvec_rows,
-    make_matfree,
-    matvec_free
 )
-from pyndg.mesh.generate import generate_box_mesh
-from pyndg.mesh import Mesh
-
-import numpy as np
-import jax
-import jax.numpy as jnp
-from jax.experimental import sparse as jsparse
-import scipy.sparse
-import scipy.sparse.linalg
-import time
 
 # Optional solver imports
 try:
@@ -33,14 +42,7 @@ try:
     import cupyx.scipy.sparse as cp_sparse
     import cupyx.scipy.sparse.linalg as cp_spla
 except ImportError:
-    cp = None
-    cp_sparse = None
-    cp_spla = None
-
-try:
-    import cupyx.cusparse as cp_cusparse
-except ImportError:
-    cp_cusparse = None
+    cp = cp_sparse = cp_spla = None
 
 try:
     import nvmath
@@ -57,18 +59,53 @@ try:
 except ImportError:
     jax_amg = None
 
-np.set_printoptions(threshold=np.inf)
-np.set_printoptions(linewidth=np.inf)
+# ---------------------------------------------------------------------------
+# Configuration
+# ---------------------------------------------------------------------------
 
-freq = 4.0
+FREQ = 4.0
+PARAMS = {"penalty": 20.0, "bc_tags": {1: BC.Dirichlet}}
+
+# Problem shared by all benchmarks
+MESH_SIZE = 8
+DEGREE = 4
+
+# Solver benchmark
+SOLVERS = [
+    "scipy",
+    "cholmod",
+    "cudss",
+    "cusparse_cg",
+    # "jax_amg",  # ON HOLD, need to compile stuff
+    "cg",
+]
+
+# Kernel benchmark
+ASSEMBLY_REPS = 3
+MATVEC_REPS = 50
+DROP_TOLS = (None, 1e-12)  # use about 1e-6 in float32
+
+# A check passes if the relative max-norm error is below TOL_FACTOR * machine eps
+TOL_FACTOR = 1e4
+# Same, for solutions against the reference solution (first solver that runs)
+SOLVER_TOL = 1e-4
+
+# Output layout
+NAME_WIDTH = 38
+COL_WIDTH = 12
+
+
+# ---------------------------------------------------------------------------
+# Manufactured solution
+# ---------------------------------------------------------------------------
 
 
 def sol_fn(xyz):
-    return np.prod(np.sin(freq * np.pi * xyz), axis=0)
+    return np.prod(np.sin(FREQ * np.pi * xyz), axis=0)
 
 
 def rhs_fn(xyz):
-    return xyz.shape[0] * freq * freq * np.pi * np.pi * sol_fn(xyz)
+    return xyz.shape[0] * FREQ * FREQ * np.pi * np.pi * sol_fn(xyz)
 
 
 def bc_fn(xyz, nxyz, maps):
@@ -78,13 +115,190 @@ def bc_fn(xyz, nxyz, maps):
     return bc_eval
 
 
+# ---------------------------------------------------------------------------
+# Utilities
+# ---------------------------------------------------------------------------
+
+
+def make_mesh(n):
+    return Mesh(*generate_box_mesh(1.0, 1.0, 1.0, n))
+
+
+def section(title):
+    print(f"\n=== {title} ===")
+
+
+def info(label, value):
+    print(f"  {label:<{NAME_WIDTH}}{value}", flush=True)
+
+
+def row(name, *cells):
+    """One table row: left-aligned name, right-aligned columns."""
+    body = "".join(f"{cell:>{COL_WIDTH}}" for cell in cells)
+    print(f"  {name:<{NAME_WIDTH}}{body}", flush=True)
+
+
+def header(title, *columns):
+    print(f"\n--- {title} ---")
+    row("name", *columns)
+    print("  " + "-" * (NAME_WIDTH + COL_WIDTH * len(columns)))
+
+
+def ms(seconds):
+    return "-" if seconds is None else f"{1e3 * seconds:.3f}"
+
+
+def sci(value):
+    return "-" if value is None else f"{value:.2e}"
+
+
+def timed(label, fn):
+    t0 = time.perf_counter()
+    out = fn()
+    info(label, f"{ms(time.perf_counter() - t0):>{COL_WIDTH}} ms")
+    return out
+
+
+def bench(fn, *args, reps=10):
+    """Time fn(*args). Returns (first, median, mean): first may include compilation."""
+    times = []
+    for _ in range(reps + 1):
+        t0 = time.perf_counter()
+        jax.block_until_ready(fn(*args))
+        times.append(time.perf_counter() - t0)
+    return times[0], np.median(times[1:]), np.mean(times[1:])
+
+
+def compare(value, reference):
+    """Relative max-norm error of dense arrays or sparse matrices; None if shapes differ."""
+    if not scipy.sparse.issparse(reference):
+        value, reference = np.asarray(value), np.asarray(reference)
+        # Mat-vecs may return (K, Np) instead of a flat vector
+        if value.size == reference.size and reference.ndim == 1:
+            value = value.reshape(-1)
+    if value.shape != reference.shape:
+        return None
+    return abs(value - reference).max() / abs(reference).max()
+
+
+def passes(err, dtype):
+    return err is not None and bool(err <= TOL_FACTOR * np.finfo(dtype).eps)
+
+
+def status(ok):
+    return "OK" if ok else "FAIL"
+
+
 def print_matrix_diagnostics(A):
     A_csr = A.tocsr()
     csr_mb = (A_csr.data.nbytes + A_csr.indices.nbytes + A_csr.indptr.nbytes) / 1e6
-    print(
-        f"  Matrix: shape={A_csr.shape}, nnz={A_csr.nnz}, dtype={A_csr.dtype}, "
-        f"idx={A_csr.indices.dtype}/{A_csr.indptr.dtype}, CSR={csr_mb:.2f} MB"
+    info("Matrix shape", A_csr.shape)
+    info("Matrix nnz", A_csr.nnz)
+    info("Matrix dtype (values / indices)", f"{A_csr.dtype} / {A_csr.indices.dtype}")
+    info("Matrix CSR size", f"{csr_mb:.2f} MB")
+
+
+# ---------------------------------------------------------------------------
+# Sparse conversions of the (ij, blocks) format
+# ---------------------------------------------------------------------------
+
+
+def block_coo(ij, blocks):
+    """Expand dense blocks into (rows, cols, data, n_block_entries) triplets."""
+    ij = np.asarray(ij)
+    data = np.asarray(blocks)
+    nb, Np, _ = data.shape
+    local = np.arange(Np)
+
+    rows = np.broadcast_to(
+        ij[:, 0, None, None] * Np + local[None, :, None], (nb, Np, Np)
+    ).ravel()
+    cols = np.broadcast_to(
+        ij[:, 1, None, None] * Np + local[None, None, :], (nb, Np, Np)
+    ).ravel()
+    return rows, cols, data.ravel()
+
+
+def to_scipy(ij, blocks, K):
+    rows, cols, data = block_coo(ij, blocks)
+    n = K * blocks.shape[1]
+    return scipy.sparse.csr_matrix((data, (rows, cols)), shape=(n, n))
+
+
+def to_jsparse(ij, blocks, K, drop_tol=None):
+    """Host-side, run once. Returns (BCOO, BCSR)."""
+    rows, cols, data = block_coo(ij, blocks)
+    n = K * blocks.shape[1]
+
+    if drop_tol is not None:  # remove (numerically) zero entries
+        keep = np.abs(data) > drop_tol * np.abs(data).max()
+        rows, cols, data = rows[keep], cols[keep], data[keep]
+
+    order = np.lexsort((cols, rows))  # by row, then column
+    rows, cols, data = rows[order], cols[order], data[order]
+
+    values = jnp.asarray(data)
+    indices = jnp.asarray(np.stack([rows, cols], axis=1), dtype=jnp.int32)
+    bcoo = jsparse.BCOO((values, indices), shape=(n, n), indices_sorted=True)
+
+    indptr = np.concatenate([[0], np.cumsum(np.bincount(rows, minlength=n))])
+    bcsr = jsparse.BCSR(
+        (values, jnp.asarray(cols, jnp.int32), jnp.asarray(indptr, jnp.int32)),
+        shape=(n, n),
     )
+    return bcoo, bcsr
+
+
+@jax.jit
+def matvec_bcoo(x, A):
+    return A @ x
+
+
+@jax.jit
+def matvec_bcsr(x, A):
+    return A @ x
+
+
+# ---------------------------------------------------------------------------
+# Linear solvers. Each returns (x, timings), or (None, reason) if unavailable.
+# ---------------------------------------------------------------------------
+
+
+def _solve_scipy(A, b):
+    t0 = time.perf_counter()
+    x = scipy.sparse.linalg.spsolve(A, b, use_umfpack=True)
+    return x, {"solve": time.perf_counter() - t0}
+
+
+def _solve_cholmod(A, b):
+    if cholmod_cholesky is None:
+        return None, "scikit-sparse is not installed"
+
+    t0 = time.perf_counter()
+    A_csc = A.tocsc()
+    t_conv = time.perf_counter() - t0
+
+    t0 = time.perf_counter()
+    try:
+        from sksparse.cholmod import CholeskyFactor
+
+        cf = CholeskyFactor(A_csc)
+        cf.factorize(A_csc)
+        x = cf.solve(b)
+    except (ImportError, AttributeError):
+        res = cholmod_cholesky(A_csc)
+        factor = res[0] if isinstance(res, tuple) else res
+        if callable(factor):
+            x = factor(b)
+        elif hasattr(factor, "solve"):
+            x = factor.solve(b)
+        else:
+            from sksparse.cholmod import cho_solve
+
+            x = cho_solve((factor, None), b)
+    t_solve = time.perf_counter() - t0
+
+    return np.asarray(x).reshape(-1), {"prep": t_conv, "solve": t_solve}
 
 
 def _cudss_dtype_code(np_dtype, cudss_mod):
@@ -120,413 +334,301 @@ def _cudss_dtype_code(np_dtype, cudss_mod):
     raise RuntimeError(f"Could not resolve {enum_name} for nvmath.bindings.cudss")
 
 
+def _solve_cudss(A, b):
+    if cp is None or nvmath is None:
+        return None, "CuPy and/or nvmath-python not installed"
+    try:
+        from nvmath.bindings import cudss
+    except ImportError:
+        return None, "nvmath.bindings.cudss unavailable"
+
+    t0 = time.perf_counter()
+    A_csr = A.tocsr()
+    if A_csr.indices.dtype != np.int32 or A_csr.indptr.dtype != np.int32:
+        A_csr.indices = A_csr.indices.astype(np.int32)
+        A_csr.indptr = A_csr.indptr.astype(np.int32)
+    A_gpu = cp_sparse.csr_matrix(A_csr)
+    b_gpu = cp.asarray(b, dtype=A_csr.dtype)
+    x_gpu = cp.zeros_like(b_gpu)
+    cp.cuda.Stream.null.synchronize()
+
+    n = int(A_gpu.shape[0])
+    offset_type = _cudss_dtype_code(A_gpu.indptr.dtype, cudss)
+    index_type = _cudss_dtype_code(A_gpu.indices.dtype, cudss)
+    value_type = _cudss_dtype_code(A_gpu.dtype, cudss)
+
+    handle = cudss.create()
+    config = cudss.config_create()
+    data = cudss.data_create(handle)
+
+    # Signature: (nrows, ncols, nnz, row_start, row_end, col_indices,
+    # values, offset_type, index_type, value_type, mtype, mview, index_base)
+    mat_a = cudss.matrix_create_csr(
+        n,
+        n,
+        int(A_gpu.nnz),
+        int(A_gpu.indptr.data.ptr),
+        0,  # row_end
+        int(A_gpu.indices.data.ptr),
+        int(A_gpu.data.data.ptr),
+        offset_type,
+        index_type,
+        value_type,
+        int(cudss.MatrixType.GENERAL),
+        int(cudss.MatrixViewType.FULL),
+        int(cudss.IndexBase.ZERO),
+    )
+    mat_b = cudss.matrix_create_dn(
+        n, 1, n, int(b_gpu.data.ptr), value_type, int(cudss.Layout.COL_MAJOR)
+    )
+    mat_x = cudss.matrix_create_dn(
+        n, 1, n, int(x_gpu.data.ptr), value_type, int(cudss.Layout.COL_MAJOR)
+    )
+    t_h2d = time.perf_counter() - t0
+
+    t0 = time.perf_counter()
+    for phase in (
+        cudss.Phase.ANALYSIS,
+        cudss.Phase.FACTORIZATION,
+        cudss.Phase.SOLVE,
+    ):
+        cudss.execute(handle, phase, config, data, mat_a, mat_x, mat_b)
+    cp.cuda.Stream.null.synchronize()
+    t_solve = time.perf_counter() - t0
+
+    cudss.matrix_destroy(mat_x)
+    cudss.matrix_destroy(mat_b)
+    cudss.matrix_destroy(mat_a)
+    cudss.data_destroy(handle, data)
+    cudss.config_destroy(config)
+    cudss.destroy(handle)
+
+    t0 = time.perf_counter()
+    x = cp.asnumpy(x_gpu).reshape(-1)
+    t_d2h = time.perf_counter() - t0
+
+    return x, {"prep": t_h2d, "solve": t_solve, "fetch": t_d2h}
+
+
+def _solve_cusparse_cg(A, b):
+    if cp is None:
+        return None, "CuPy is not installed"
+
+    t0 = time.perf_counter()
+    A_csr = A.tocsr()
+    A_gpu = cp_sparse.csr_matrix(A_csr)
+    b_gpu = cp.asarray(b, dtype=A_csr.dtype)
+    cp.cuda.Stream.null.synchronize()
+    t_h2d = time.perf_counter() - t0
+
+    t0 = time.perf_counter()
+    x_gpu, cg_info = cp_spla.cg(A_gpu, b_gpu, rtol=1e-7, maxiter=1000)
+    cp.cuda.Stream.null.synchronize()
+    t_solve = time.perf_counter() - t0
+
+    t0 = time.perf_counter()
+    x = cp.asnumpy(x_gpu)
+    t_d2h = time.perf_counter() - t0
+
+    timings = {"prep": t_h2d, "solve": t_solve, "fetch": t_d2h}
+    return x, {**timings, "note": f"cg info={cg_info}"}
+
+
+def _solve_jax(A, b, solve):
+    """Shared transfer and timing logic for the JAX-based solvers."""
+    t0 = time.perf_counter()
+    A_jax = jsparse.BCOO.from_scipy_sparse(A)
+    b_jax = jnp.asarray(b)
+    A_jax.block_until_ready()
+    b_jax.block_until_ready()
+    t_h2d = time.perf_counter() - t0
+
+    t0 = time.perf_counter()
+    x_jax = solve(A_jax, b_jax)
+    x_jax.block_until_ready()
+    t_solve = time.perf_counter() - t0
+
+    t0 = time.perf_counter()
+    x = np.asarray(x_jax)
+    t_d2h = time.perf_counter() - t0
+
+    return x, {"prep": t_h2d, "solve": t_solve, "fetch": t_d2h}
+
+
+def _solve_jax_amg(A, b):
+    if jax_amg is None:
+        return None, "jax_amg is not installed"
+    return _solve_jax(A, b, jax_amg.solve)
+
+
+def _solve_cg(A, b):
+    def solve(A_jax, b_jax):
+        return jax.scipy.sparse.linalg.cg(lambda v: A_jax @ v, b_jax, tol=1e-7)[0]
+
+    return _solve_jax(A, b, solve)
+
+
+SOLVER_FNS = {
+    "scipy": _solve_scipy,
+    "cholmod": _solve_cholmod,
+    "cudss": _solve_cudss,
+    "cusparse_cg": _solve_cusparse_cg,
+    "jax_amg": _solve_jax_amg,
+    "cg": _solve_cg,
+}
+
+
 def solve_system(A, b, solver="scipy"):
-    """Solve Ax = b and report conversion + solve timings. Returns None if skipped."""
-    if solver == "scipy":
-        t0 = time.perf_counter()
-        x = scipy.sparse.linalg.spsolve(A, b, use_umfpack=True)
-        print(f"  [scipy] Solve: {time.perf_counter() - t0:.4f} [s]")
-        return x
-
-    elif solver == "cholmod":
-        if cholmod_cholesky is None:
-            print("  WARNING: scikit-sparse is not installed; skipping cholmod.")
-            return None
-        t0 = time.perf_counter()
-        A_csc = A.tocsc()
-        t_conv = time.perf_counter() - t0
-
-        t0 = time.perf_counter()
-        try:
-            from sksparse.cholmod import CholeskyFactor
-
-            cf = CholeskyFactor(A_csc)
-            cf.factorize(A_csc)
-            x = cf.solve(b)
-        except (ImportError, AttributeError):
-            res = cholmod_cholesky(A_csc)
-            factor = res[0] if isinstance(res, tuple) else res
-            if callable(factor):
-                x = factor(b)
-            elif hasattr(factor, "solve"):
-                x = factor.solve(b)
-            else:
-                from sksparse.cholmod import cho_solve
-
-                x = cho_solve((factor, None), b)
-        t_solve = time.perf_counter() - t0
-        print(f"  [cholmod] CSR->CSC: {t_conv:.4f} [s] | Solve: {t_solve:.4f} [s]")
-        return np.asarray(x).reshape(-1)
-
-    elif solver == "cudss":
-        if cp is None or nvmath is None:
-            print("  WARNING: CuPy and/or nvmath-python not installed; skipping cudss.")
-            return None
-        try:
-            from nvmath.bindings import cudss
-        except ImportError:
-            print("  WARNING: nvmath.bindings.cudss unavailable; skipping cudss.")
-            return None
-
-        t0 = time.perf_counter()
-        A_csr = A.tocsr()
-        if A_csr.indices.dtype != np.int32 or A_csr.indptr.dtype != np.int32:
-            A_csr.indices = A_csr.indices.astype(np.int32)
-            A_csr.indptr = A_csr.indptr.astype(np.int32)
-        A_gpu = cp_sparse.csr_matrix(A_csr)
-        b_gpu = cp.asarray(b, dtype=A_csr.dtype)
-        x_gpu = cp.zeros_like(b_gpu)
-        cp.cuda.Stream.null.synchronize()
-
-        n = int(A_gpu.shape[0])
-        offset_type = _cudss_dtype_code(A_gpu.indptr.dtype, cudss)
-        index_type = _cudss_dtype_code(A_gpu.indices.dtype, cudss)
-        value_type = _cudss_dtype_code(A_gpu.dtype, cudss)
-
-        handle = cudss.create()
-        config = cudss.config_create()
-        data = cudss.data_create(handle)
-
-        csr_offsets = int(A_gpu.indptr.data.ptr)
-        csr_offsets_end = 0
-        csr_columns = int(A_gpu.indices.data.ptr)
-        csr_values = int(A_gpu.data.data.ptr)
-
-        # Signature: (nrows, ncols, nnz, row_start, row_end, col_indices,
-        # values, offset_type, index_type, value_type, mtype, mview, index_base)
-        mat_a = cudss.matrix_create_csr(
-            n,
-            n,
-            int(A_gpu.nnz),
-            csr_offsets,
-            csr_offsets_end,
-            csr_columns,
-            csr_values,
-            offset_type,
-            index_type,
-            value_type,
-            int(cudss.MatrixType.GENERAL),
-            int(cudss.MatrixViewType.FULL),
-            int(cudss.IndexBase.ZERO),
-        )
-
-        mat_b = cudss.matrix_create_dn(
-            n, 1, n, int(b_gpu.data.ptr), value_type, int(cudss.Layout.COL_MAJOR)
-        )
-        mat_x = cudss.matrix_create_dn(
-            n, 1, n, int(x_gpu.data.ptr), value_type, int(cudss.Layout.COL_MAJOR)
-        )
-
-        t_h2d = time.perf_counter() - t0
-
-        t0 = time.perf_counter()
-        cudss.execute(handle, cudss.Phase.ANALYSIS, config, data, mat_a, mat_x, mat_b)
-        cudss.execute(
-            handle, cudss.Phase.FACTORIZATION, config, data, mat_a, mat_x, mat_b
-        )
-        cudss.execute(handle, cudss.Phase.SOLVE, config, data, mat_a, mat_x, mat_b)
-        cp.cuda.Stream.null.synchronize()
-        t_solve = time.perf_counter() - t0
-
-        cudss.matrix_destroy(mat_x)
-        cudss.matrix_destroy(mat_b)
-        cudss.matrix_destroy(mat_a)
-        cudss.data_destroy(handle, data)
-        cudss.config_destroy(config)
-        cudss.destroy(handle)
-
-        t0 = time.perf_counter()
-        x = cp.asnumpy(x_gpu).reshape(-1)
-        t_d2h = time.perf_counter() - t0
-        print(
-            f"  [cudss] CPU->GPU: {t_h2d:.4f} [s] | "
-            f"Solve: {t_solve:.4f} [s] | GPU->CPU: {t_d2h:.4f} [s]"
-        )
-        return x
-
-    elif solver == "cusparse_cg":
-        if cp is None:
-            print("  WARNING: CuPy is not installed; skipping cusparse_cg_ichol.")
-            return None
-        t0 = time.perf_counter()
-        A_csr = A.tocsr()
-        A_gpu = cp_sparse.csr_matrix(A_csr)
-        b_gpu = cp.asarray(b, dtype=A_csr.dtype)
-        cp.cuda.Stream.null.synchronize()
-        t_h2d = time.perf_counter() - t0
-
-        t0 = time.perf_counter()
-        x_gpu, info = cp_spla.cg(A_gpu, b_gpu, rtol=1e-7, maxiter=1000)
-        cp.cuda.Stream.null.synchronize()
-        t_solve = time.perf_counter() - t0
-
-        print(f"  [cusparse_cg] info: {info}")
-
-        t0 = time.perf_counter()
-        x = cp.asnumpy(x_gpu)
-        t_d2h = time.perf_counter() - t0
-        print(
-            f"  [cusparse_cg] CPU->GPU: {t_h2d:.4f} [s] | "
-            f"Solve: {t_solve:.4f} [s] | GPU->CPU: {t_d2h:.4f} [s]"
-        )
-        return x
-
-    elif solver == "jax_amg":
-        if jax_amg is None:
-            print("  WARNING: jax_amg is not installed; skipping jax_amg.")
-            return None
-        t0 = time.perf_counter()
-        A_jax = jsparse.BCOO.from_scipy_sparse(A)
-        b_jax = jnp.asarray(b)
-        A_jax.block_until_ready()
-        b_jax.block_until_ready()
-        t_h2d = time.perf_counter() - t0
-
-        t0 = time.perf_counter()
-        x_jax = jax_amg.solve(A_jax, b_jax)
-        x_jax.block_until_ready()
-        t_solve = time.perf_counter() - t0
-
-        t0 = time.perf_counter()
-        x = np.asarray(x_jax)
-        t_d2h = time.perf_counter() - t0
-        print(
-            f"  [jax_amg] CPU->GPU (CSR->BCOO): {t_h2d:.4f} [s] | "
-            f"Solve: {t_solve:.4f} [s] | GPU->CPU: {t_d2h:.4f} [s]"
-        )
-        return x
-
-    elif solver == "cg":
-        t0 = time.perf_counter()
-        A_jax = jsparse.BCOO.from_scipy_sparse(A)
-        b_jax = jnp.asarray(b)
-        A_jax.block_until_ready()
-        b_jax.block_until_ready()
-        t_h2d = time.perf_counter() - t0
-
-        t0 = time.perf_counter()
-        x_jax, _ = jax.scipy.sparse.linalg.cg(lambda v: A_jax @ v, b_jax, tol=1e-7)
-        x_jax.block_until_ready()
-        t_solve = time.perf_counter() - t0
-
-        t0 = time.perf_counter()
-        x = np.asarray(x_jax)
-        t_d2h = time.perf_counter() - t0
-        print(
-            f"  [cg] CPU->GPU (CSR->BCOO): {t_h2d:.4f} [s] | "
-            f"Solve: {t_solve:.4f} [s] | GPU->CPU: {t_d2h:.4f} [s]"
-        )
-        return x
-
-    else:
+    """Solve Ax = b. Returns (x, timings), or (None, reason) if skipped."""
+    if solver not in SOLVER_FNS:
         raise ValueError(f"Unknown solver: {solver}")
+    return SOLVER_FNS[solver](A, b)
 
 
-def main():
-    degs = [2]
-    meshes = [Mesh(*generate_box_mesh(1.0, 1.0, 1.0, n)) for n in [8]]
-    solvers = [
-        "scipy",
-        "cholmod",
-        "cudss",
-        "cusparse_cg",
-        "jax_amg",
-        "cg",
-    ]
-
-    params = {"penalty": 20.0, "bc_tags": {1: BC.Dirichlet}}
-
-    l2_err_table = np.empty((len(meshes), len(degs)))
-    hs = [mesh.inradius.max() for mesh in meshes]
-
-    for i, mesh in enumerate(meshes):
-        for j, deg in enumerate(degs):
-            print(f"N={deg} h={hs[i]:.2e}")
-
-            mesh_ops = MeshOps(mesh, deg)
-            problem = Poisson(mesh_ops, params)
-
-            print("Assembling...")
-            t0 = time.time()
-            problem.assemble()
-            rhs = problem.assemble_rhs(rhs_fn, bc_fn)
-            rhs_tmp = rhs.flatten(order="F")
-            dt = time.time() - t0
-            print(f"Assembled in {dt:.2f} [s]")
-            print_matrix_diagnostics(problem.stiff_mat)
-
-            def l2_norm(x):
-                return np.sqrt(np.sum((x.T @ problem.mass) * x.T))
-
-            uex = sol_fn(mesh_ops.xyz)
-
-            for solver in solvers:
-                print(f"Solving with {solver}...")
-                t0 = time.time()
-                uh = solve_system(problem.stiff_mat, rhs_tmp, solver=solver)
-                if uh is None:
-                    continue
-                dt = time.time() - t0
-                print(f"Total ({solver}) in {dt:.4f} [s]")
-
-                uh = uh.reshape(mesh_ops.Np, mesh_ops.K, order="F")
-                l2_err_table[i, j] = l2_norm(uh - uex) / l2_norm(uex)
-                print(f"  L2 error: {l2_err_table[i, j]:.4e}")
-
-    print(l2_err_table)
+# ---------------------------------------------------------------------------
+# Benchmarks
+# ---------------------------------------------------------------------------
 
 
-def bench(fn, *args, reps=10):
-    times = []
-    for _ in range(reps + 1):
-        t0 = time.perf_counter()
-        jax.block_until_ready(fn(*args))
-        times.append(time.perf_counter() - t0)
-    print(
-        f"{fn.__name__}: first {times[0]:.4f}s, "
-        f"later (median) {np.median(times[1:]):.4f}s "
-        f"later (avg) {np.mean(times[1:]):.4f}s "
-    )
+def benchmark_kernels():
+    """Check and time the assembly and mat-vec kernels.
 
-from jax.experimental import sparse as jsparse
+    Returns (failed checks, mesh_ops, assembled reference problem).
+    """
+    section("Setup")
+    failures = []
 
+    mesh = timed("Mesh generation", lambda: make_mesh(MESH_SIZE))
+    mesh_ops = timed("Mesh ops", lambda: MeshOps(mesh, DEGREE))
+    dims, mesh_data = timed("Mesh data", mesh_ops.build_mesh_data)
 
-def to_jsparse(ij, stiff, K, drop_tol=None):
-    """Host-side, run once. Returns (BCOO, BCSR)."""
-    ij = np.asarray(ij)
-    data = np.asarray(stiff)
-    nb, Np, _ = data.shape
-    n = K * Np
-    local = np.arange(Np)
+    problem = Poisson(mesh_ops, PARAMS)
+    timed("Block indices", problem._assemble_ij)
 
-    rows = np.broadcast_to(
-        ij[:, 0, None, None] * Np + local[None, :, None], (nb, Np, Np)
-    ).ravel()
-    cols = np.broadcast_to(
-        ij[:, 1, None, None] * Np + local[None, None, :], (nb, Np, Np)
-    ).ravel()
-    data = data.ravel()
+    # Separate instance, so the reference does not touch the kernels' inputs
+    reference = Poisson(mesh_ops, PARAMS)
+    timed("Reference assembly", reference.assemble)
+    A_ref = reference.stiff_mat.tocsr()
 
-    if drop_tol is not None:  # remove (numerically) zero entries
-        keep = np.abs(data) > drop_tol * np.abs(data).max()
-        rows, cols, data = rows[keep], cols[keep], data[keep]
+    info("Degree / mesh size", f"{DEGREE} / {MESH_SIZE}")
+    info("Elements / nodes per element", f"{dims.K} / {dims.Np}")
+    print_matrix_diagnostics(A_ref)
 
-    order = np.lexsort((cols, rows))  # by row, then column
-    rows, cols, data = rows[order], cols[order], data[order]
+    section("Kernels (times in ms, errors relative to the reference)")
 
-    values = jnp.asarray(data)
-    indices = jnp.asarray(np.stack([rows, cols], axis=1), dtype=jnp.int32)
-    bcoo = jsparse.BCOO((values, indices), shape=(n, n), indices_sorted=True)
-
-    indptr = np.concatenate([[0], np.cumsum(np.bincount(rows, minlength=n))])
-    bcsr = jsparse.BCSR(
-        (values, jnp.asarray(cols, jnp.int32), jnp.asarray(indptr, jnp.int32)),
-        shape=(n, n),
-    )
-    return bcoo, bcsr
-
-
-@jax.jit
-def matvec_bcoo(x, A):
-    return A @ x
-
-
-@jax.jit
-def matvec_bcsr(x, A):
-    return A @ x
-
-def main2():
-    n = 8
-    deg = 5
-
-    t0 = time.perf_counter()
-    mesh = Mesh(*generate_box_mesh(1.0, 1.0, 1.0, n))
-    dt = time.perf_counter() - t0
-    print(f"Mesh generated in: {dt:.2f}")
-    print(f"  # elements: {mesh.e2e.shape[0]}")
-
-    t0 = time.perf_counter()
-    mesh_ops = MeshOps(mesh, deg)
-    dt = time.perf_counter() - t0
-    print(f"Mesh ops built in: {dt:.2f}")
-
-    t0 = time.perf_counter()
-    dims, mesh_data = mesh_ops.build_mesh_data()
-    dt = time.perf_counter() - t0
-    print(f"Mesh data built in: {dt:.2f}")
-
-    params = {"penalty": 20.0, "bc_tags": {1: BC.Dirichlet}}
-    problem = Poisson(mesh_ops, params)
-
-    t0 = time.perf_counter()
-    problem._assemble_ij()
-    #problem.assemble()
-    #rhs = problem.assemble_rhs(rhs_fn, bc_fn)
-    dt = time.perf_counter() - t0
-    print(f"Assembled in {dt:.2f} [s]")
-
-    NR = 3
-
-    mr, sr = block_assemble_kernel(mesh_data, params["penalty"], dims)
-
-    for fn in [
+    header("Assembly", "first", "median", "mean", "err stiff", "err mass", "status")
+    mass_ref = None
+    for fn in (
         block_assemble_kernel,
         block_assemble_kernel_v2,
         block_assemble_kernel_v3,
         block_assemble_kernel_v4,
-    ]:
-        m, s = fn(mesh_data, params["penalty"], dims)
+    ):
+        args = (mesh_data, PARAMS["penalty"], dims)
+        times = bench(fn, *args, reps=ASSEMBLY_REPS)
+        m, s = fn(*args)
+        err_s = compare(to_scipy(problem.ij, s, dims.K), A_ref)
+        ok = passes(err_s, s.dtype)
+        # Mass blocks are only cross-checked against the first kernel
+        if mass_ref is None:
+            mass_ref, mass_cell = m, "ref"
+        else:
+            err_m = compare(m, mass_ref)
+            ok = ok and passes(err_m, m.dtype)
+            mass_cell = sci(err_m)
+        row(fn.__name__, *map(ms, times), sci(err_s), mass_cell, status(ok))
+        if not ok:
+            failures.append(fn.__name__)
 
-        ok1 = np.allclose(np.asarray(m), np.asarray(mr))
-        ok2 = np.allclose(np.asarray(s), np.asarray(sr))
-        print(f"Correctness check: {ok1 and ok2}")
+    # The block-based mat-vecs below use the blocks of the last kernel (v4)
+    n_dofs = dims.K * dims.Np
+    x = jnp.asarray(np.random.default_rng(0).standard_normal(n_dofs))
+    y_ref = A_ref @ np.asarray(x, dtype=np.float64)
 
-        s.block_until_ready()
-        t0 = time.perf_counter()
-        for _ in range(NR):
-            m, s = fn(mesh_data, params["penalty"], dims)
-            s.block_until_ready()
-        dt = time.perf_counter() - t0
-        print(f"Assembled JAX {fn} in {dt/NR:.2f} [s]")
+    def run(fn, *args, label=None):
+        name = label or fn.__name__
+        times = bench(fn, *args, reps=MATVEC_REPS)
+        y = fn(*args)
+        err = compare(y, y_ref)
+        ok = passes(err, y.dtype)
+        row(name, *map(ms, times), sci(err), status(ok))
+        if not ok:
+            failures.append(name)
 
-    NR = 50
-
-    x = jnp.zeros(mesh_ops.K * mesh_ops.Np)
+    header("Mat-vec", "first", "median", "mean", "error", "status")
     ij = jnp.array(problem.ij)
-
-    for fn in [
-        matvec_vmap,
-        matvec_segment,
-        matvec_fori,
-    ]:
-        bench(fn, x, ij, s, dims.Np)
-        y = fn(x, ij, s, dims.Np)
-        y.block_until_ready()
-        t0 = time.perf_counter()
-        for _ in range(NR):
-            y = fn(x, ij, s, dims.Np)
-            y.block_until_ready()
-        dt = time.perf_counter() - t0
-        print(f"MatVec JAX {fn} in {dt/NR:.2f} [s]")
+    for fn in (matvec_vmap, matvec_segment, matvec_fori):
+        run(fn, x, ij, s, dims.Np)
 
     diag, neigh = to_cell_blocks(mesh_data, s)
-    A = to_row_blocks(diag, neigh)
+    run(matvec_cells, x, diag, neigh, mesh_data.e2e)
+
+    A_rows = to_row_blocks(diag, neigh)
     cols = jnp.concatenate([jnp.arange(dims.K)[:, None], mesh_data.e2e], axis=1)
+    run(matvec_rows, x, A_rows, cols)
 
-    bench(matvec_vmap, x, ij, s, dims.Np)
-    bench(matvec_cells, x, diag, neigh, mesh_data.e2e)
-    bench(matvec_rows, x, A, cols)
-
-    for tol in (None, 1e-12):  # use about 1e-6 in float32
+    for tol in DROP_TOLS:
         bcoo, bcsr = to_jsparse(ij, s, dims.K, drop_tol=tol)
-        print(f"drop_tol={tol}, nnz={bcoo.nse}")
         for fn, M in ((matvec_bcoo, bcoo), (matvec_bcsr, bcsr)):
-            bench(fn, x, M)
+            run(fn, x, M, label=f"{fn.__name__} drop={tol} nnz={M.nse}")
+
+    table = make_matfree(mesh_data, PARAMS["penalty"], dims)
+    run(matvec_free, x, table)
+
+    return failures, mesh_ops, reference
 
 
-    table = make_matfree(mesh_data, params["penalty"], dims)
-    bench(matvec_free, x, table)
+def benchmark_solvers(problem):
+    """Time the linear solvers and check them against the first one that runs."""
+    section("Linear solvers (times in ms)")
+    rhs = timed(
+        "RHS assembly",
+        lambda: problem.assemble_rhs(rhs_fn, bc_fn).flatten(order="F"),
+    )
+    A = problem.stiff_mat
+
+    header("Solve", "prep", "solve", "fetch", "total", "residual", "error", "status")
+    failures, notes = [], []
+    x_ref = None
+
+    for solver in SOLVERS:
+        t0 = time.perf_counter()
+        x, extra = solve_system(A, rhs, solver=solver)
+        total = time.perf_counter() - t0
+        if x is None:
+            row(solver, *["-"] * 6, "SKIP")
+            notes.append(f"{solver}: {extra}")
+            continue
+        if "note" in extra:
+            notes.append(f"{solver}: {extra['note']}")
+
+        residual = np.linalg.norm(A @ x - rhs) / np.linalg.norm(rhs)
+        if x_ref is None:
+            x_ref, err_cell, state = x, "-", "REF"
+        else:
+            err = compare(x, x_ref)
+            ok = err is not None and bool(err <= SOLVER_TOL)
+            err_cell, state = sci(err), status(ok)
+            if not ok:
+                failures.append(solver)
+
+        times = [ms(extra.get(key)) for key in ("prep", "solve", "fetch")]
+        row(solver, *times, ms(total), sci(residual), err_cell, state)
+
+    for note in notes:
+        print(f"  note  {note}")
+
+    return failures
+
+
+def main():
+    failures, _, problem = benchmark_kernels()
+    failures += benchmark_solvers(problem)
+
+    if failures:
+        raise SystemExit("\nFAILED checks:\n  " + "\n  ".join(failures))
+    print("\nAll checks passed.")
 
 
 if __name__ == "__main__":
-    main2()
+    main()
