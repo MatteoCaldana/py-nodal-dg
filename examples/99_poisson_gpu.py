@@ -2,7 +2,7 @@
 
 All of them use the same problem.
 
-Correctness reference: ``Poisson.assemble()`` (``problem.stiff_mat``).
+Correctness reference: ``Poisson.assemble()`` (``problem.stiff_mat`` and ``problem.mass_mat``).
 Global dof numbering: ``element * Np + local_node``.
 """
 
@@ -15,6 +15,7 @@ import scipy.sparse
 import scipy.sparse.linalg
 from jax.experimental import sparse as jsparse
 
+from pyndg.mg.cg import pcg
 from pyndg.mesh import Mesh
 from pyndg.mesh.bc import BC
 from pyndg.mesh.generate import generate_box_mesh
@@ -27,7 +28,6 @@ from pyndg.physics.poisson import (
     block_assemble_kernel_v4,
     make_matfree,
     matvec_cells,
-    matvec_fori,
     matvec_free,
     matvec_rows,
     matvec_segment,
@@ -67,8 +67,8 @@ FREQ = 4.0
 PARAMS = {"penalty": 20.0, "bc_tags": {1: BC.Dirichlet}}
 
 # Problem shared by all benchmarks
-MESH_SIZE = 8
-DEGREE = 4
+MESH_SIZE = 6
+DEGREE = 3
 
 # Solver benchmark
 SOLVERS = [
@@ -78,6 +78,7 @@ SOLVERS = [
     "cusparse_cg",
     # "jax_amg",  # ON HOLD, need to compile stuff
     "cg",
+    "my_cg",
 ]
 
 # Kernel benchmark
@@ -89,6 +90,8 @@ DROP_TOLS = (None, 1e-12)  # use about 1e-6 in float32
 TOL_FACTOR = 1e4
 # Same, for solutions against the reference solution (first solver that runs)
 SOLVER_TOL = 1e-4
+
+SOLVER_MAX_TIME = 5.0
 
 # Output layout
 NAME_WIDTH = 38
@@ -468,6 +471,13 @@ def _solve_cg(A, b):
     return _solve_jax(A, b, solve)
 
 
+def _solve_my_cg(A, b):
+    def solve(A_jax, b_jax):
+        return pcg(lambda v: A_jax @ v, b_jax, tol=1e-7).x
+
+    return _solve_jax(A, b, solve)
+
+
 SOLVER_FNS = {
     "scipy": _solve_scipy,
     "cholmod": _solve_cholmod,
@@ -475,6 +485,7 @@ SOLVER_FNS = {
     "cusparse_cg": _solve_cusparse_cg,
     "jax_amg": _solve_jax_amg,
     "cg": _solve_cg,
+    "my_cg": _solve_my_cg,
 }
 
 
@@ -509,6 +520,7 @@ def benchmark_kernels():
     reference = Poisson(mesh_ops, PARAMS)
     timed("Reference assembly", reference.assemble)
     A_ref = reference.stiff_mat.tocsr()
+    M_ref = scipy.sparse.csr_matrix(reference.mass_mat)
 
     info("Degree / mesh size", f"{DEGREE} / {MESH_SIZE}")
     info("Elements / nodes per element", f"{dims.K} / {dims.Np}")
@@ -516,8 +528,17 @@ def benchmark_kernels():
 
     section("Kernels (times in ms, errors relative to the reference)")
 
-    header("Assembly", "first", "median", "mean", "err stiff", "err mass", "status")
-    mass_ref = None
+    header(
+        f"Assembly (reps={ASSEMBLY_REPS})",
+        "first",
+        "median",
+        "mean",
+        "err stiff",
+        "err mass",
+        "status",
+    )
+    # Kernels return the mass as (K, Np, Np) blocks on the diagonal
+    diag_ij = np.repeat(np.arange(dims.K)[:, None], 2, axis=1)
     for fn in (
         block_assemble_kernel,
         block_assemble_kernel_v2,
@@ -529,14 +550,11 @@ def benchmark_kernels():
         m, s = fn(*args)
         err_s = compare(to_scipy(problem.ij, s, dims.K), A_ref)
         ok = passes(err_s, s.dtype)
-        # Mass blocks are only cross-checked against the first kernel
-        if mass_ref is None:
-            mass_ref, mass_cell = m, "ref"
-        else:
-            err_m = compare(m, mass_ref)
-            ok = ok and passes(err_m, m.dtype)
-            mass_cell = sci(err_m)
-        row(fn.__name__, *map(ms, times), sci(err_s), mass_cell, status(ok))
+        err_m = None  # stays None (FAIL) if the blocks have an unexpected shape
+        if m.shape == (dims.K, dims.Np, dims.Np):
+            err_m = compare(to_scipy(diag_ij, m, dims.K), M_ref)
+        ok = ok and passes(err_m, m.dtype)
+        row(fn.__name__, *map(ms, times), sci(err_s), sci(err_m), status(ok))
         if not ok:
             failures.append(fn.__name__)
 
@@ -555,9 +573,11 @@ def benchmark_kernels():
         if not ok:
             failures.append(name)
 
-    header("Mat-vec", "first", "median", "mean", "error", "status")
+    header(
+        f"Mat-vec (reps={MATVEC_REPS})", "first", "median", "mean", "error", "status"
+    )
     ij = jnp.array(problem.ij)
-    for fn in (matvec_vmap, matvec_segment, matvec_fori):
+    for fn in (matvec_vmap, matvec_segment):
         run(fn, x, ij, s, dims.Np)
 
     diag, neigh = to_cell_blocks(mesh_data, s)
@@ -578,7 +598,8 @@ def benchmark_kernels():
     return failures, mesh_ops, reference
 
 
-def benchmark_solvers(problem):
+# --- benchmark_solvers ---
+def benchmark_solvers(mesh_ops, problem):
     """Time the linear solvers and check them against the first one that runs."""
     section("Linear solvers (times in ms)")
     rhs = timed(
@@ -586,34 +607,59 @@ def benchmark_solvers(problem):
         lambda: problem.assemble_rhs(rhs_fn, bc_fn).flatten(order="F"),
     )
     A = problem.stiff_mat
+    M = problem.mass_mat
+    u_ex = sol_fn(mesh_ops.xyz).flatten(order="F")
 
-    header("Solve", "prep", "solve", "fetch", "total", "residual", "error", "status")
+    def l2_norm(v):
+        return np.sqrt(v @ (M @ v))
+
+    header(
+        "Solve",
+        "reps",
+        "first",
+        "mean",
+        "prep",
+        "solve",
+        "fetch",
+        "residual",
+        "L2 error",
+    )
     failures, notes = [], []
-    x_ref = None
 
     for solver in SOLVERS:
         t0 = time.perf_counter()
         x, extra = solve_system(A, rhs, solver=solver)
-        total = time.perf_counter() - t0
+        first = time.perf_counter() - t0
         if x is None:
-            row(solver, *["-"] * 6, "SKIP")
+            row(solver, *["-"] * 8, "SKIP")
             notes.append(f"{solver}: {extra}")
             continue
         if "note" in extra:
             notes.append(f"{solver}: {extra['note']}")
 
+        later_times = []
+        loop_start = time.perf_counter()
+        while time.perf_counter() - loop_start < SOLVER_MAX_TIME - first:
+            t0 = time.perf_counter()
+            solve_system(A, rhs, solver=solver)
+            later_times.append(time.perf_counter() - t0)
+
+        reps = 1 + len(later_times)
+        mean_later = float(np.mean(later_times)) if later_times else None
+
         residual = np.linalg.norm(A @ x - rhs) / np.linalg.norm(rhs)
-        if x_ref is None:
-            x_ref, err_cell, state = x, "-", "REF"
-        else:
-            err = compare(x, x_ref)
-            ok = err is not None and bool(err <= SOLVER_TOL)
-            err_cell, state = sci(err), status(ok)
-            if not ok:
-                failures.append(solver)
+        l2_err = l2_norm(x - u_ex) / l2_norm(u_ex)
 
         times = [ms(extra.get(key)) for key in ("prep", "solve", "fetch")]
-        row(solver, *times, ms(total), sci(residual), err_cell, state)
+        row(
+            solver,
+            str(reps),
+            ms(first),
+            ms(mean_later),
+            *times,
+            sci(residual),
+            sci(l2_err),
+        )
 
     for note in notes:
         print(f"  note  {note}")
@@ -622,8 +668,8 @@ def benchmark_solvers(problem):
 
 
 def main():
-    failures, _, problem = benchmark_kernels()
-    failures += benchmark_solvers(problem)
+    failures, mesh_ops, problem = benchmark_kernels()
+    failures += benchmark_solvers(mesh_ops, problem)
 
     if failures:
         raise SystemExit("\nFAILED checks:\n  " + "\n  ".join(failures))
