@@ -129,19 +129,20 @@ COL_WIDTH = 12
 # Manufactured solution
 # ---------------------------------------------------------------------------
 
-
+@jax.jit
 def sol_fn(xyz):
-    return np.prod(np.sin(FREQ * np.pi * xyz), axis=0)
+    return jnp.prod(jnp.sin(FREQ * jnp.pi * xyz), axis=0)
 
-
+@jax.jit
 def rhs_fn(xyz):
-    return xyz.shape[0] * FREQ * FREQ * np.pi * np.pi * sol_fn(xyz)
+    return xyz.shape[0] * FREQ * FREQ * jnp.pi * jnp.pi * sol_fn(xyz)
 
-
+@jax.jit
 def bc_fn(xyz, nxyz, maps):
     bc_eval = np.zeros(xyz.shape[1:])
     for bc in maps.values():
-        bc_eval.flat[bc] = sol_fn(xyz.reshape(xyz.shape[0], -1)[:, bc])
+        vals = sol_fn(xyz.reshape(xyz.shape[0], -1)[:, bc])
+        bc_eval = bc_eval.ravel().at[bc].set(vals).reshape(bc_eval.shape)
     return bc_eval
 
 

@@ -1,6 +1,8 @@
 from pathlib import Path
 import scipy.io
 import numpy as np
+import jax
+import jax.numpy as jnp
 
 from pyndg.mesh import read_mesh
 from pyndg.mesh.bc import BC
@@ -10,18 +12,22 @@ from pyndg.physics.poisson import Poisson
 freq = 1.0
 
 
+@jax.jit
 def sol_fn(xyz):
-    return np.prod(np.sin(freq * np.pi * xyz), axis=0)
+    return jnp.prod(jnp.sin(freq * jnp.pi * xyz), axis=0)
 
 
+@jax.jit
 def bc_fn(xyz, nxyz, maps):
-    bc_eval = np.zeros(xyz.shape[1:])
-    bc_eval.flat[maps[1]] = sol_fn(xyz.reshape(xyz.shape[0], -1)[:, maps[1]])
+    bc_eval = jnp.zeros(xyz.shape[1:])
+    vals = sol_fn(xyz.reshape(xyz.shape[0], -1)[:, maps[1]])
+    bc_eval = bc_eval.ravel().at[maps[1]].set(vals).reshape(bc_eval.shape)
     return bc_eval
 
 
+@jax.jit
 def rhs_fn(xyz):
-    return xyz.shape[0] * freq * freq * np.pi * np.pi * sol_fn(xyz)
+    return xyz.shape[0] * freq * freq * jnp.pi * jnp.pi * sol_fn(xyz)
 
 
 def _test_allclose_sparse(A, B, atol=1e-12):

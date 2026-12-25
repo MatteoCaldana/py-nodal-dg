@@ -8,6 +8,8 @@ from pyndg.mesh import Mesh
 
 from pathlib import Path
 import numpy as np
+import jax
+import jax.numpy as jnp
 import matplotlib.pyplot as plt
 import scipy.sparse
 import argparse
@@ -25,11 +27,12 @@ def sol_fn(xyz):
 def rhs_fn(xyz):
     return xyz.shape[0] * freq * freq * np.pi * np.pi * sol_fn(xyz)
 
-
+#@jax.jit
 def bc_fn(xyz, nxyz, maps):
-    bc_eval = np.zeros(xyz.shape[1:])
+    bc_eval = jnp.zeros(xyz.shape[1:])
     for bc in maps.values():
-        bc_eval.flat[bc] = sol_fn(xyz.reshape(xyz.shape[0], -1)[:, bc])
+        vals = sol_fn(xyz.reshape(xyz.shape[0], -1)[:, bc])
+        bc_eval = bc_eval.ravel().at[bc].set(vals).reshape(bc_eval.shape)
     return bc_eval
 
 
@@ -121,9 +124,9 @@ def main():
     parser.add_argument("--dim")
     args = parser.parse_args()
 
-    if args.act == "3":
+    if args.dim == "3":
         main_convergence(dim=3)
-    elif args.act == "2":
+    elif args.dim == "2":
         main_convergence(dim=2)
     else:
         main_circle()
