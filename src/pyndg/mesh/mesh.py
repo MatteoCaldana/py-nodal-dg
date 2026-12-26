@@ -415,13 +415,13 @@ class Mesh:
         self.per_b2b = per_b2b
         self.per_bf2f = per_bf2f
 
-        print("Building mesh...")
+        print(f"Building mesh with {e2v.shape[0]} elements and {vxyz.shape[0]} vertices...")
         check_mesh_orientation(vxyz, e2v)
         print("   Building connectivity maps...")
         self.e2e, self.e2f, self.f2e = build_e2e_e2f(e2v)
 
         if self.face_tag is None:
-            print("WARNING: mesh has no face tags, all BC set to 1.")
+            print("   [WARNING] Mesh has no face tags, all BC set to 1.")
             self.face_tag = (self.e2e == np.arange(self.K)[:, None]).astype(int)
 
         print("   Building connectivity edges...")

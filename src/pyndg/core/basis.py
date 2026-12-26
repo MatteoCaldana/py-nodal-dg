@@ -289,11 +289,13 @@ def rs_to_ab(r, s):
 
     a = np.empty_like(r, dtype=bkd.np_prec)
     for n in range(r.size):
-        den = np.abs(s[n] - 1.0)
-        if den > 0.0:
-            if den < 1e-14:
+        den = 1.0 - s[n]
+        num = 1.0 + r[n]
+        if np.abs(den) > 0.0:
+            toll = np.finfo(bkd.np_prec).eps * np.max([1.0, np.abs(s[n])])
+            if np.abs(den) < toll and num != 0.0:
                 print("WARNING: denominator close to zero in rs_to_ab!")
-            a[n] = 2 * (1 + r[n]) / (1 - s[n]) - 1
+            a[n] = 2 * num / den - 1
         else:
             a[n] = -1
     return a, s
@@ -552,19 +554,23 @@ def rst_to_abc(r, s, t):
     a = np.empty_like(r, dtype=bkd.np_prec)
     b = np.empty_like(s, dtype=bkd.np_prec)
     for n in range(r.size):
-        den = np.abs(t[n] + s[n])
-        if den > 0.0:
-            if den < 1e-14:
-                print("WARNING: denominator 1 close to zero in rst_to_abc!")
-            a[n] = -2.0 * (1 + r[n]) / (t[n] + s[n]) - 1
+        den = t[n] + s[n]
+        num = 1.0 + r[n]
+        if np.abs(den) > 0.0:
+            toll = np.finfo(bkd.np_prec).eps * np.max([np.abs(t[n]), np.abs(s[n])])
+            if np.abs(den) < toll and num != 0.0:
+                print("WARNING: denominator (t[n] + s[n]) close to zero in rst_to_abc!")
+            a[n] = -2.0 * num / den - 1.0
         else:
             a[n] = -1
 
-        den = np.abs(t[n] - 1.0)
-        if den > 0.0:
-            if den < 1e-14:
-                print("WARNING: denominator 2 close to zero in rst_to_abc!")
-            b[n] = 2 * (1 + s[n]) / (1 - t[n]) - 1
+        den = 1.0 - t[n]
+        num = 1.0 + s[n]
+        if np.abs(den) > 0.0:
+            toll = np.finfo(bkd.np_prec).eps * np.max([1.0, np.abs(t[n])])
+            if np.abs(den) < toll and num != 0.0:
+                print("WARNING: denominator (1.0 - t[n]) close to zero in rst_to_abc!")
+            b[n] = 2.0 * num / den - 1.0
         else:
             b[n] = -1
 

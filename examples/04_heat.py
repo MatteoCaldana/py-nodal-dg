@@ -1,5 +1,13 @@
+import argparse
+from collections import defaultdict
 from dataclasses import dataclass
-from typing import Callable
+from functools import partial
+import time
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import scipy.sparse as sp
 
 from pyndg.mesh import Mesh
 from pyndg.mesh.bc import BC
@@ -7,23 +15,118 @@ from pyndg.mesh.generate import generate_box_mesh, generate_rectangular_mesh
 from pyndg.ops.meshops import MeshOps
 from pyndg.physics.poisson import Poisson
 
-import argparse
-import numpy as np
-import scipy.sparse
-import scipy.sparse.linalg
+jax.config.update("jax_enable_x64", True)
 
-np.set_printoptions(threshold=np.inf)
-np.set_printoptions(linewidth=np.inf)
+try:
+    import cupy as cp
+    import cupyx.scipy.sparse as cpsp
+    from nvmath.sparse import advanced as cudss
+
+    USE_CUDSS = jax.default_backend() == "gpu"
+except ImportError:
+    USE_CUDSS = False
+
+if not USE_CUDSS:
+    from sksparse.cholmod import cho_factor
+
+THETA = {"cn": 0.5, "be": 1.0}
+
+# Global profiler state:
+# - stack: active (key, t0) entries
+# - incl: total elapsed time per label
+# - counts: call count per label
+_PROF = {
+    "stack": [],
+    "incl": defaultdict(float),
+    "counts": defaultdict(int),
+}
+# Global cache for cuDSS solvers so they stay alive outside a context manager
+_SPD_CACHE: dict[int, tuple] = {}
 
 
-# TODO:
-# - CHOLMOD from scikit sparse
-# - cuSPARSE
-# - jax-amg https://github.com/jx-wang-s-group/JAX-AMG
+def _sync(x=None) -> None:
+    if isinstance(x, jax.Array):
+        jax.block_until_ready(x)
+    if USE_CUDSS:
+        cp.cuda.get_current_stream().synchronize()
 
 
+def prof_reset() -> None:
+    _PROF["stack"].clear()
+    _PROF["incl"].clear()
+    _PROF["counts"].clear()
 
-@dataclass
+
+def prof_start(key: str, sync_obj=None) -> None:
+    _sync(sync_obj)
+    _PROF["stack"].append([key, time.perf_counter()])
+
+
+def prof_stop(key: str, sync_obj=None) -> None:
+    _sync(sync_obj)
+    entry_key, t0 = _PROF["stack"].pop()
+    assert entry_key == key, f"Profiler mismatch: expected {entry_key!r}, got {key!r}"
+    _PROF["incl"][key] += time.perf_counter() - t0
+    _PROF["counts"][key] += 1
+
+
+def _prof_hierarchy() -> tuple[list[str], dict[str, list[str]], dict[str, float]]:
+    incl: dict[str, float] = _PROF["incl"]
+    children: dict[str, set[str]] = defaultdict(set)
+    roots: list[str] = []
+
+    for key in incl:
+        if "." in key:
+            parent = key.rsplit(".", 1)[0]
+            if parent in incl:
+                children[parent].add(key)
+            else:
+                roots.append(key)
+        else:
+            roots.append(key)
+
+    exclusive: dict[str, float] = {}
+    for key, total_t in incl.items():
+        kids_t = sum(incl[c] for c in children.get(key, ()))
+        exclusive[key] = max(0.0, total_t - kids_t)
+
+    sorted_children = {
+        p: sorted(kids, key=lambda c: -incl[c]) for p, kids in children.items()
+    }
+    return sorted(roots, key=lambda k: -incl[k]), sorted_children, exclusive
+
+
+def print_prof_summary() -> None:
+    incl: dict[str, float] = _PROF["incl"]
+    counts: dict[str, int] = _PROF["counts"]
+    if not incl:
+        return
+
+    roots, children, exclusive = _prof_hierarchy()
+    total = sum(incl[r] for r in roots) or 1.0
+
+    print("\n--- Profiling summary ---")
+    print(
+        f"{'Section':<38} {'Incl (s)':>10} {'Excl (s)':>10} {'Share':>8} {'Calls':>8}"
+    )
+
+    def _show(key: str, depth: int) -> None:
+        indent = "  " * depth
+        label = f"{indent}{key.rsplit('.', 1)[-1] if depth else key}"
+        v = incl[key]
+        excl = exclusive[key]
+        print(
+            f"{label:<38} {v:10.4f} {excl:10.4f} {100.0 * v / total:7.1f}% {counts[key]:8d}"
+        )
+        for child in children.get(key, ()):
+            _show(child, depth + 1)
+
+    for root in roots:
+        _show(root, 0)
+    print(f"{'total_profiled (roots)':<38} {total:10.4f}")
+
+
+@dataclass(frozen=True)  # hashable, so it can be a static jit argument
 class HeatConfig:
     dim: int = 2
     degs: tuple[int, ...] = (1,)
@@ -32,180 +135,171 @@ class HeatConfig:
     t_start: float = 0.0
     t_end: float = 0.1
     dt: float = 1e-3
-    integrator: str = "theta"  # "theta" or "ssp3"
-    theta: float = 0.5  # 0.0: forward Euler, 0.5: Crank-Nicolson, 1.0: backward Euler
+    integrator: str = "cn"  # "cn": Crank-Nicolson, "be": backward Euler
     penalty: float = 20.0
-    nref_2d: int = 4
-    box_ns_3d: tuple[int, ...] = (4, 6, 8, 10)
+    ns: tuple[int, ...] = (4, 6, 8, 10)
+
+    @property
+    def theta(self) -> float:
+        return THETA[self.integrator]
 
 
-def sol_fn(xyz: np.ndarray, t: float, freq: float, alpha: float) -> np.ndarray:
-    """Manufactured solution for du/dt - alpha * Lap(u) = rhs_fn with homogeneous source."""
+@jax.jit
+def sol_fn(xyz: jax.Array, t: float, freq: float, alpha: float) -> jax.Array:
+    """Manufactured solution of du/dt - alpha * Lap(u) = 0."""
     dim = xyz.shape[0]
-    decay = np.exp(-alpha * dim * (freq * np.pi) ** 2 * t)
-    return decay * np.prod(np.sin(freq * np.pi * xyz), axis=0)
+    decay = jnp.exp(-alpha * dim * (freq * jnp.pi) ** 2 * t)
+    return decay * jnp.prod(jnp.sin(freq * jnp.pi * xyz), axis=0)
 
 
-def ic_fn(xyz: np.ndarray, cfg: HeatConfig) -> np.ndarray:
+def ic_fn(xyz: jax.Array, cfg: HeatConfig) -> jax.Array:
     return sol_fn(xyz, cfg.t_start, cfg.freq, cfg.alpha)
 
 
-def rhs_fn(xyz: np.ndarray, t: float, cfg: HeatConfig) -> np.ndarray:
-    """Source term f in du/dt - alpha * Lap(u) = f (zero for the decaying eigenmode above)."""
-    return np.zeros(xyz.shape[1:], dtype=float)
+def rhs_fn(xyz: jax.Array, t: float, cfg: HeatConfig) -> jax.Array:
+    """Source term f in du/dt - alpha * Lap(u) = f (zero for the decaying eigenmode)."""
+    return jnp.zeros(xyz.shape[1:])
 
 
+@partial(jax.jit, static_argnames="cfg")
 def bc_fn(
-    xyz: np.ndarray,
-    nxyz: np.ndarray,
+    xyz: jax.Array,
+    nxyz: jax.Array,
     maps: dict,
     t: float,
     cfg: HeatConfig,
-) -> np.ndarray:
-    bc_eval = np.zeros(xyz.shape[1:], dtype=float)
-    u_exact = sol_fn(xyz, t, cfg.freq, cfg.alpha)
-    flat_xyz = xyz.reshape(xyz.shape[0], -1)
-    for bc_idx in maps.values():
-        bc_eval.flat[bc_idx] = u_exact.reshape(-1)[bc_idx]
-        _ = flat_xyz[:, bc_idx]  # kept for API parity with Poisson bc_fn
-    return bc_eval
+) -> jax.Array:
+    idx = jnp.concatenate(list(maps.values()))
+    u = sol_fn(xyz, t, cfg.freq, cfg.alpha).ravel()
+    return jnp.zeros_like(u).at[idx].set(u[idx]).reshape(xyz.shape[1:])
+
+
+def to_dofs(field: jax.Array, Np: int) -> jax.Array:
+    """Flatten a nodal field to the cell-contiguous DOF order of the block matrices."""
+    if field.ndim == 2 and field.shape[0] == Np:  # (Np, K) -> (K, Np)
+        field = field.T
+    return field.ravel()
+
+
+def clear_spd_cache() -> None:
+    """Explicitly release cached cuDSS solvers."""
+    for solver, _ in _SPD_CACHE.values():
+        solver.close()
+    _SPD_CACHE.clear()
+
+
+def create_spd_backend(lhs: sp.spmatrix, rhs_op: sp.spmatrix):
+    """Factorize the SPD matrix `lhs` once on the best available device.
+
+    Returns (solve, rhs_op, from_jax, to_jax), with rhs_op on the solver's device.
+    """
+    prof_start("main.solve_heat.factorization")
+    try:
+        if not USE_CUDSS:
+            factor = cho_factor(sp.csc_array(lhs), lower=True, order="amd")
+            return factor.solve, rhs_op.tocsr(), np.asarray, jnp.asarray
+
+        options = cudss.DirectSolverOptions(
+            sparse_system_type=cudss.DirectSolverMatrixType.SPD,
+            sparse_system_view=cudss.DirectSolverMatrixViewType.UPPER,
+        )
+        A = cpsp.csr_matrix(sp.triu(lhs, format="csr"))
+
+        solver = cudss.DirectSolver(A, cp.zeros(A.shape[0]), options=options)
+        solver.plan()
+        solver.factorize()
+        _SPD_CACHE[id(solver)] = (solver, A)
+
+        def solve(b):
+            solver.reset_operands(b=b)
+            return solver.solve()
+
+        return (
+            solve,
+            cpsp.csr_matrix(rhs_op.tocsr()),
+            cp.from_dlpack,
+            jax.dlpack.from_dlpack,
+        )
+    finally:
+        prof_stop("main.solve_heat.factorization")
+
+
+def solve_heat(poisson: Poisson, cfg: HeatConfig) -> jax.Array:
+    """Theta-scheme integration of M du/dt + alpha * A u = F(t).
+
+    (M + theta dt alpha A) u^{n+1} = (M - (1 - theta) dt alpha A) u^n
+                                     + dt (theta F^{n+1} + (1 - theta) F^n)
+    """
+    prof_start("main.solve_heat")
+    try:
+        Np = poisson.mesh_ops.Np
+        n_steps = max(1, round((cfg.t_end - cfg.t_start) / cfg.dt))
+        dt = (cfg.t_end - cfg.t_start) / n_steps  # land exactly on t_end
+        theta = cfg.theta
+
+        M, A = poisson.mass_mat, cfg.alpha * poisson.stiff_mat
+        lhs = M + theta * dt * A
+        rhs_op = M - (1.0 - theta) * dt * A
+
+        def load(t: float, prefix: str) -> jax.Array:
+            # assemble_rhs returns M f + b_D(g) for -Lap(u) = f, so scale by alpha
+            label = f"{prefix}.rhs_assembly"
+            prof_start(label)
+            out = None
+            try:
+                F = poisson.assemble_rhs(
+                    lambda x: rhs_fn(x, t, cfg) / cfg.alpha,
+                    partial(bc_fn, t=t, cfg=cfg),
+                )
+                out = cfg.alpha * to_dofs(F, Np)
+                return out
+            finally:
+                prof_stop(label, sync_obj=out)
+
+        u0 = to_dofs(ic_fn(jnp.asarray(poisson.mesh_ops.xyz), cfg), Np)
+
+        solve, B, from_jax, to_jax = create_spd_backend(lhs, rhs_op)
+
+        prof_start("main.solve_heat.np_jax_transfer", u0)
+        u = from_jax(u0)
+        prof_stop("main.solve_heat.np_jax_transfer")
+
+        F_old = from_jax(load(cfg.t_start, "main.solve_heat"))
+
+        prof_start("main.solve_heat.time_advancing")
+        try:
+            for n in range(1, n_steps + 1):
+                F_new = from_jax(
+                    load(cfg.t_start + n * dt, "main.solve_heat.time_advancing")
+                )
+                prof_start("main.solve_heat.time_advancing.linear_algebra")
+                rhs = B @ u + dt * (theta * F_new + (1.0 - theta) * F_old)
+                prof_stop("main.solve_heat.time_advancing.linear_algebra")
+
+                prof_start("main.solve_heat.time_advancing.linear_solver")
+                u = solve(rhs)
+                prof_stop("main.solve_heat.time_advancing.linear_solver")
+                F_old = F_new
+        finally:
+            prof_stop("main.solve_heat.time_advancing")
+
+        prof_start("main.solve_heat.np_jax_transfer")
+        out = to_jax(u)
+        prof_stop("main.solve_heat.np_jax_transfer", sync_obj=out)
+        return out
+    finally:
+        prof_stop("main.solve_heat")
 
 
 def build_meshes(cfg: HeatConfig) -> list[Mesh]:
     if cfg.dim == 2:
-        e2v, vxy, _ = generate_rectangular_mesh(1.0, 1.0, n=4, structured=True)
-        meshes = [Mesh(vxy, e2v)]
-        for _ in range(cfg.nref_2d):
-            meshes.append(meshes[-1].refine())
-        return meshes
+        return [
+            Mesh(*generate_rectangular_mesh(1.0, 1.0, n, structured=True)[:2])
+            for n in cfg.ns
+        ]
     if cfg.dim == 3:
-        return [Mesh(*generate_box_mesh(1.0, 1.0, 1.0, n)) for n in cfg.box_ns_3d]
+        return [Mesh(*generate_box_mesh(1.0, 1.0, 1.0, n)) for n in cfg.ns]
     raise ValueError(f"Unsupported dimension: {cfg.dim}")
-
-
-def _get_block_mass(poisson: Poisson) -> np.ndarray:
-    """Return element-local mass matrices with shape (K, Np, Np)."""
-    return np.asarray(poisson.mass, dtype=float)
-
-
-def _apply_mass_inv(mass_inv: np.ndarray, rhs: np.ndarray) -> np.ndarray:
-    """Apply per-element M_k^{-1} to rhs of shape (Np, K) without F-reshapes."""
-    return np.einsum("kij,jk->ik", mass_inv, rhs)
-
-
-def _assemble_bc_blk(
-    poisson: Poisson,
-    u_shape: tuple[int, ...],
-    bc_eval_fn: Callable[[np.ndarray, np.ndarray, dict, float], np.ndarray],
-    t: float,
-) -> np.ndarray:
-    bc_blk = np.asarray(
-        poisson.assemble_rhs(
-            lambda _xyz: np.zeros(u_shape, dtype=float),
-            lambda xyz, nxyz, maps: bc_eval_fn(xyz, nxyz, maps, t),
-        ),
-        dtype=float,
-    )
-    if bc_blk.ndim == 1:
-        bc_blk = bc_blk.reshape(u_shape, order="F")
-    return bc_blk
-
-
-def solve_heat_theta(
-    mesh_ops: MeshOps,
-    poisson: Poisson,
-    cfg: HeatConfig,
-    rhs_eval_fn: Callable[[np.ndarray, float], np.ndarray],
-    bc_eval_fn: Callable[[np.ndarray, np.ndarray, dict, float], np.ndarray],
-) -> np.ndarray:
-    """Theta-method time integration using the DG stiffness and mass operators."""
-    dt = cfg.dt
-    theta = cfg.theta
-    alpha = cfg.alpha
-
-    n_steps = int(np.ceil((cfg.t_end - cfg.t_start) / dt))
-    actual_dt = (cfg.t_end - cfg.t_start) / n_steps
-
-    M = scipy.sparse.csc_matrix(poisson.mass_mat)
-    S = scipy.sparse.csc_matrix(poisson.stiff_mat)
-
-    # Note: sign convention of poisson.stiff_mat should match du/dt + alpha * S u = rhs.
-    lhs = M + theta * actual_dt * alpha * S
-    rhs_op = M - (1.0 - theta) * actual_dt * alpha * S
-    lhs_lu = scipy.sparse.linalg.factorized(lhs)
-
-    u = np.asarray(ic_fn(mesh_ops.xyz, cfg), dtype=float)
-    t = cfg.t_start
-
-    for _ in range(n_steps):
-        t_next = t + actual_dt
-
-        f_curr = np.asarray(rhs_eval_fn(mesh_ops.xyz, t), dtype=float).flatten(order="F")
-        f_next = np.asarray(rhs_eval_fn(mesh_ops.xyz, t_next), dtype=float).flatten(order="F")
-
-        bc_curr = _assemble_bc_blk(poisson, u.shape, bc_eval_fn, t).flatten(order="F")
-        bc_next = _assemble_bc_blk(poisson, u.shape, bc_eval_fn, t_next).flatten(order="F")
-
-        u_flat = u.flatten(order="F")
-        b = (
-            rhs_op @ u_flat
-            + actual_dt
-            * ((1.0 - theta) * (f_curr + alpha * bc_curr) + theta * (f_next + alpha * bc_next))
-        )
-        u_flat = lhs_lu(b)
-        u = u_flat.reshape(mesh_ops.Np, mesh_ops.K, order="F")
-        t = t_next
-
-    return u
-
-
-def solve_heat_ssp3(
-    mesh_ops: MeshOps,
-    poisson: Poisson,
-    cfg: HeatConfig,
-    rhs_eval_fn: Callable[[np.ndarray, float], np.ndarray],
-    bc_eval_fn: Callable[[np.ndarray, np.ndarray, dict, float], np.ndarray],
-) -> np.ndarray:
-    """3-stage, 3rd-order SSP Runge-Kutta (Shu-Osher) using block-wise M^{-1}."""
-    dt = cfg.dt
-    alpha = cfg.alpha
-
-    n_steps = int(np.ceil((cfg.t_end - cfg.t_start) / dt))
-    actual_dt = (cfg.t_end - cfg.t_start) / n_steps
-
-    mass = _get_block_mass(poisson)  # shape (K, Np, Np)
-    mass_inv = np.linalg.inv(mass)
-    S = scipy.sparse.csc_matrix(poisson.stiff_mat)
-
-    u = np.asarray(ic_fn(mesh_ops.xyz, cfg), dtype=float)  # shape (Np, K)
-    t = cfg.t_start
-
-    def apply_stiff(u_blk: np.ndarray) -> np.ndarray:
-        # Isolate pyndg's F-ordered stiffness indexing to one helper.
-        su_flat = S @ u_blk.ravel(order="F")
-        return su_flat.reshape(mesh_ops.Np, mesh_ops.K, order="F")
-
-    def rhs_operator(u_blk: np.ndarray, t_stage: float) -> np.ndarray:
-        f_blk = np.asarray(rhs_eval_fn(mesh_ops.xyz, t_stage), dtype=float)
-        bc_blk = _assemble_bc_blk(poisson, u_blk.shape, bc_eval_fn, t_stage)
-        residual = -alpha * apply_stiff(u_blk) + f_blk + alpha * bc_blk
-        return _apply_mass_inv(mass_inv, residual)
-
-    for _ in range(n_steps):
-        u0 = u
-
-        k1 = rhs_operator(u0, t)
-        u1 = u0 + actual_dt * k1
-
-        k2 = rhs_operator(u1, t + actual_dt)
-        u2 = 0.75 * u0 + 0.25 * (u1 + actual_dt * k2)
-
-        k3 = rhs_operator(u2, t + 0.5 * actual_dt)
-        u = (u0 + 2.0 * (u2 + actual_dt * k3)) / 3.0
-
-        t += actual_dt
-
-    return u
 
 
 def comp_convergence(table: np.ndarray, hs: list[float]) -> np.ndarray:
@@ -222,68 +316,73 @@ def comp_convergence(table: np.ndarray, hs: list[float]) -> np.ndarray:
 
 
 def main_convergence(cfg: HeatConfig) -> None:
-    meshes = build_meshes(cfg)
-    params = {"penalty": cfg.penalty, "bc_tags": {1: BC.Dirichlet}}
+    prof_reset()
+    prof_start("main")
+    try:
+        meshes = build_meshes(cfg)
+        params = {"penalty": cfg.penalty, "bc_tags": {1: BC.Dirichlet}}
 
-    l2_err_table = np.empty((len(meshes), len(cfg.degs)), dtype=float)
-    hs = [mesh.inradius.max() for mesh in meshes]
+        l2_err_table = np.empty((len(meshes), len(cfg.degs)), dtype=float)
+        hs = [mesh.inradius.max() for mesh in meshes]
 
-    for i, mesh in enumerate(meshes):
-        for j, deg in enumerate(cfg.degs):
-            print(
-                f"dim={cfg.dim} N={deg} h={hs[i]:.2e} dt={cfg.dt:.2e} "
-                f"integrator={cfg.integrator} theta={cfg.theta}"
-            )
-
-            mesh_ops = MeshOps(mesh, deg)
-            poisson = Poisson(mesh_ops, params)
-            print("Assembling...")
-            poisson.assemble()
-
-            print("Time-stepping...")
-            if cfg.integrator == "theta":
-                uh = solve_heat_theta(
-                    mesh_ops=mesh_ops,
-                    poisson=poisson,
-                    cfg=cfg,
-                    rhs_eval_fn=lambda xyz, t: rhs_fn(xyz, t, cfg),
-                    bc_eval_fn=lambda xyz, nxyz, maps, t: bc_fn(xyz, nxyz, maps, t, cfg),
+        for i, mesh in enumerate(meshes):
+            for j, deg in enumerate(cfg.degs):
+                print(
+                    f"dim={cfg.dim} N={deg} h={hs[i]:.2e} dt={cfg.dt:.2e} "
+                    f"integrator={cfg.integrator} theta={cfg.theta}"
                 )
-            elif cfg.integrator == "ssp3":
-                uh = solve_heat_ssp3(
-                    mesh_ops=mesh_ops,
-                    poisson=poisson,
-                    cfg=cfg,
-                    rhs_eval_fn=lambda xyz, t: rhs_fn(xyz, t, cfg),
-                    bc_eval_fn=lambda xyz, nxyz, maps, t: bc_fn(xyz, nxyz, maps, t, cfg),
+
+                prof_start("main.mesh_ops")
+                mesh_ops = MeshOps(mesh, deg)
+                poisson = Poisson(mesh_ops, params, version="v4")
+                prof_stop("main.mesh_ops")
+
+                print("Assembling...")
+                prof_start("main.assembly")
+                poisson.assemble()
+                prof_stop("main.assembly")
+
+                print("Time-stepping...")
+                uh = solve_heat(poisson, cfg)
+
+                prof_start("main.error_eval")
+
+                def l2_norm(x: jax.Array) -> float:
+                    x = x.reshape(-1, mesh_ops.Np)
+                    return float(
+                        jnp.sqrt(jnp.einsum("ki,kij,kj->", x, poisson.mass, x))
+                    )
+
+                u_exact = to_dofs(
+                    sol_fn(jnp.asarray(mesh_ops.xyz), cfg.t_end, cfg.freq, cfg.alpha),
+                    mesh_ops.Np,
                 )
-            else:
-                raise ValueError(f"Unsupported integrator: {cfg.integrator}")
+                l2_err_table[i, j] = l2_norm(uh - u_exact) / l2_norm(u_exact)
+                prof_stop("main.error_eval")
 
-            mass = _get_block_mass(poisson)
+        print("Relative L2 error table:")
+        print(l2_err_table)
+        convergence = comp_convergence(l2_err_table, hs)
+        print("Estimated convergence rates:")
+        print(convergence)
+    finally:
+        prof_stop("main")
 
-            def l2_norm(x: np.ndarray) -> float:
-                mx = np.einsum("kij,jk->ik", mass, x)
-                return float(np.sqrt(np.sum(x * mx)))
-
-            u_exact = sol_fn(mesh_ops.xyz, cfg.t_end, cfg.freq, cfg.alpha)
-            l2_err_table[i, j] = l2_norm(uh - u_exact) / l2_norm(u_exact)
-
-    print("Relative L2 error table:")
-    print(l2_err_table)
-    convergence = comp_convergence(l2_err_table, hs)
-    print("Estimated convergence rates:")
-    print(convergence)
+    print_prof_summary()
 
 
 def main() -> None:
+    # python 04_heat.py --dim 2 --deg 1 2 3 4 --ns 4 6 8 10 --dt 4e-5 --t-end 0.1 --freq 1.0
+    # python 04_heat.py --dim 3 --deg 1 2 3 --ns 4 6 8 --dt 4e-5 --t-end 0.1 --freq 1.0
+
     parser = argparse.ArgumentParser()
     parser.add_argument("--dim", type=int, default=2, choices=[2, 3])
-    parser.add_argument("--deg", type=int, nargs="+", default=[1, 2])
-    parser.add_argument("--dt", type=float, default=1e-4)
-    parser.add_argument("--t-end", type=float, default=1e-3)
-    parser.add_argument("--integrator", type=str, default="theta", choices=["theta", "ssp3"])
-    parser.add_argument("--theta", type=float, default=0.5)
+    parser.add_argument("--deg", type=int, nargs="+", default=[1, 2, 3, 4])
+    parser.add_argument("--ns", type=int, nargs="+", default=[4, 6, 8, 10])
+    parser.add_argument("--dt", type=float, default=4e-5)
+    parser.add_argument("--t-end", type=float, default=1e-1)
+    parser.add_argument("--freq", type=float, default=1.0)
+    parser.add_argument("--integrator", type=str, default="cn", choices=list(THETA))
     args = parser.parse_args()
 
     cfg = HeatConfig(
@@ -292,8 +391,8 @@ def main() -> None:
         dt=args.dt,
         t_end=args.t_end,
         integrator=args.integrator,
-        theta=args.theta,
-        freq=1.0 if args.dim == 3 else 4.0,
+        freq=args.freq,
+        ns=tuple(args.ns),
     )
     main_convergence(cfg)
 

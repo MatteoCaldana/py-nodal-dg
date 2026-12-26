@@ -122,7 +122,7 @@ def generate_rectangular_mesh(
     gmsh.model.mesh.generate(2)
     e2v, vxy, boundary_data = _gmsh_extractor_callback(s1)
     gmsh.finalize()
-    return e2v, vxy, _f2t_to_face_mat(e2v, boundary_data)
+    return vxy, e2v, _f2t_to_face_mat(e2v, boundary_data)
 
 
 def generate_mesh_1d(xmin, xmax, K, mesh_per):

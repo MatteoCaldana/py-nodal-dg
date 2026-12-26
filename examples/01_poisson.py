@@ -76,7 +76,7 @@ def main_convergence(dim):
     if dim == 2:
         degs = [1, 2, 3, 4, 5]
         nref = 4
-        e2v, vxy, _ = generate_rectangular_mesh(1.0, 1.0, n=4, structured=True)
+        vxy, e2v, _ = generate_rectangular_mesh(1.0, 1.0, n=4, structured=True)
         meshes = [Mesh(vxy, e2v)]
         for _ in range(nref):
             meshes.append(meshes[-1].refine())

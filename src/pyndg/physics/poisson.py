@@ -465,38 +465,53 @@ def _get_block_idxs(Np, cell_id1, cell_id2=None):
     if cell_id2 is None:
         cell_id2 = cell_id1
 
-    row_indices = jnp.arange(cell_id1 * Np, (cell_id1 + 1) * Np, dtype=jnp.int32)
-    col_indices = jnp.arange(cell_id2 * Np, (cell_id2 + 1) * Np, dtype=jnp.int32)
-    rows_grid, cols_grid = jnp.meshgrid(row_indices, col_indices, indexing="ij")
-    return rows_grid.flatten(), cols_grid.flatten()
+    row_indices = np.arange(cell_id1 * Np, (cell_id1 + 1) * Np, dtype=np.int32)
+    col_indices = np.arange(cell_id2 * Np, (cell_id2 + 1) * Np, dtype=np.int32)
+    rows_grid, cols_grid = np.meshgrid(row_indices, col_indices, indexing="ij")
+    return rows_grid.reshape((-1)), cols_grid.reshape((-1))
 
 
-def assemble_stiff_from_blocks(mesh, stiff_blocks):
+def assemble_coo_ij_stiff(mesh, Np):
+    connectivity_edges = mesh.connectivity_edges
+    ii12, jj12 = zip(*(_get_block_idxs(Np, k1, k2) for k1, k2 in connectivity_edges))
+    ii21, jj21 = zip(*(_get_block_idxs(Np, k2, k1) for k1, k2 in connectivity_edges))
+    ii, jj = zip(*(_get_block_idxs(Np, k) for k in range(mesh.K)))
+    ii = np.concatenate([np.concatenate(ii), *ii12, *ii21])
+    jj = np.concatenate([np.concatenate(jj), *jj12, *jj21])
+    return ii, jj
+
+
+def assemble_coo_ij_mass(mesh, Np):
+    ii, jj = zip(*(_get_block_idxs(Np, k) for k in range(mesh.K)))
+    return np.concatenate(ii), np.concatenate(jj)
+
+
+def assemble_stiff_from_blocks(mesh, stiff_blocks, return_raw=False):
     K = mesh.K
     Np = stiff_blocks[0].shape[0]
     n = K * Np
 
-    # stiffness
-    connectivity_edges = mesh.connectivity_edges
-    ii12, jj12 = zip(*(_get_block_idxs(Np, k1, k2) for k1, k2 in connectivity_edges))
-    ii21, jj21 = zip(*(_get_block_idxs(Np, k2, k1) for k1, k2 in connectivity_edges))
-    ii, jj = zip(*(_get_block_idxs(Np, k) for k in range(K)))
-    ii = jnp.concatenate([jnp.concatenate(ii), *ii12, *ii21])
-    jj = jnp.concatenate([jnp.concatenate(jj), *jj12, *jj21])
-    stiff_mat = scipy.sparse.coo_matrix(
-        (stiff_blocks.flatten(), (ii, jj)), shape=(n, n)
-    ).tocsr()
-    return stiff_mat
+    ii, jj = assemble_coo_ij_stiff(mesh, Np)
+    values = stiff_blocks.flatten()
+
+    if return_raw:
+        return jnp.asarray(ii), jnp.asarray(ii), values
+    else:
+        return scipy.sparse.coo_matrix((values, (ii, jj)), shape=(n, n)).tocsr()
 
 
-def assemble_mass_from_blocks(mesh, mass_blocks):
+def assemble_mass_from_blocks(mesh, mass_blocks, return_raw=False):
     K = mesh.K
     Np = mass_blocks[0].shape[0]
-    ii, jj = zip(*(_get_block_idxs(Np, k) for k in range(K)))
-    ii = jnp.concatenate(ii)
-    jj = jnp.concatenate(jj)
     n = K * Np
-    return scipy.sparse.coo_matrix((mass_blocks.flatten(), (ii, jj)), shape=(n, n))
+
+    ii, jj = assemble_coo_ij_mass(mesh, Np)
+    values = mass_blocks.flatten()
+
+    if return_raw:
+        return jnp.asarray(ii), jnp.asarray(ii), values
+    else:
+        return scipy.sparse.coo_matrix((values, (ii, jj)), shape=(n, n)).tocsr()
 
 
 _KERNELS = {
@@ -539,7 +554,7 @@ class Poisson:
         connectivity_edges = self.mesh_ops.mesh.connectivity_edges
         self.ij = jnp.vstack(
             [
-                jnp.stack([jnp.arange(self.mesh_ops.K)] * 2, axis=1),
+                np.stack([np.arange(self.mesh_ops.K)] * 2, axis=1),
                 connectivity_edges,
                 connectivity_edges[:, ::-1],
             ]
@@ -597,7 +612,7 @@ class Poisson:
     def matvec(self, x):
         if self._matvec is None:
             self._matvec = self._make_matvec()
-        return jnp.asarray(self._matvec(jnp.asarray(x)))
+        return self._matvec(x)
 
 
 @partial(jax.jit, static_argnames=["Np"])
