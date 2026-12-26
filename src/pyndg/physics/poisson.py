@@ -1,5 +1,7 @@
 import jax
 import jax.numpy as jnp
+from jax import lax
+import numpy as np
 import scipy.sparse
 from functools import partial
 
@@ -251,7 +253,7 @@ def make_grouped_kernel(mesh_data, tables):
     """Host-side, run once per mesh."""
     idx = jnp.asarray(mesh_data.eid2ef)  # (2, n_blocks): cell, face
     t = jnp.asarray(tables["tid"])[idx[0], idx[1]]
-    order = jnp.argsort(t, kind="stable")
+    order = jnp.argsort(t, stable=True)
     ids, counts = jnp.unique(t, return_counts=True)
     groups = [(int(i), int(n)) for i, n in zip(ids, counts)]
     cells, faces = jnp.asarray(idx[0][order]), jnp.asarray(idx[1][order])
@@ -322,7 +324,7 @@ def _rhs_volume_kernel(mesh_data, f):
 
 
 @partial(jax.jit, static_argnames=["Nf"])
-def _rhs_coupling_assemble_kernel(mesh_data, Dn, vol, gtau, u_dir, u_neu, cids, K, Nf):
+def _rhs_coupling_assemble_kernel(mesh_data, Dn, vol, gtau, u_bc, cids, K, Nf):
     def _assemble_elem_kernel(cid):
         rhs_loc = vol[:, cid]
         for lfid in range(Nf):
@@ -333,8 +335,8 @@ def _rhs_coupling_assemble_kernel(mesh_data, Dn, vol, gtau, u_dir, u_neu, cids, 
             Dn1_f = Dn[cid, lfid][Fm1, :]  # (Nfp, Np)
 
             tag = mesh_data.face_tag[cid, lfid]
-            uD = jnp.where(tag == 1, u_dir[lfid, :, cid], 0.0)
-            uN = jnp.where(tag == 2, u_neu[lfid, :, cid], 0.0)
+            uD = jnp.where(tag == 1, u_bc[lfid, :, cid], 0.0)
+            uN = jnp.where(tag == 2, u_bc[lfid, :, cid], 0.0)
 
             rhs_loc = rhs_loc.at[Fm1].add(mmE @ (gamma * uD + uN))
             rhs_loc = rhs_loc - Dn1_f.T @ (mmE @ uD)
@@ -344,14 +346,14 @@ def _rhs_coupling_assemble_kernel(mesh_data, Dn, vol, gtau, u_dir, u_neu, cids, 
     return jax.vmap(_assemble_elem_kernel)(cids).T
 
 
-def rhs_assemble_kernel(mesh_data, penalty, dims, f, u_dir, u_neu):
+def rhs_assemble_kernel(mesh_data, penalty, dims, f, u_bc):
     Dxyz = _Dxyz_kernel(mesh_data)
     Dn = _Dnormal_kernel(mesh_data, Dxyz, dims.Nfp)
     hinv = _hinv_kernel(mesh_data, dims.Nfp)
     gtau = penalty * (dims.N + 1) * (dims.N + 1) * hinv
     vol = _rhs_volume_kernel(mesh_data, f)
     return _rhs_coupling_assemble_kernel(
-        mesh_data, Dn, vol, gtau, u_dir, u_neu, jnp.arange(dims.K), dims.K, dims.Nf
+        mesh_data, Dn, vol, gtau, u_bc, jnp.arange(dims.K), dims.K, dims.Nf
     )
 
 
@@ -364,16 +366,16 @@ rhs_assemble_kernel_v2 = rhs_assemble_kernel
 #   T[f, a].T @ U   = Dphi_a[fm]^T Mf u   (Dirichlet consistency term)
 # where U is u lifted to the cell nodes. This relies on Mf being symmetric.
 @jax.jit
-def _rhs_tables_kernel(mesh_data, tables, gtau, f, u_dir, u_neu):
+def _rhs_tables_kernel(mesh_data, tables, gtau, f, u_bc):
     K, Np = mesh_data.face_tag.shape[0], tables["E"].shape[-1]
     Nfp = mesh_data.vmap_m.shape[1]
     w = jnp.einsum("dfk,adk->kfa", mesh_data.nxyz[:, ::Nfp, :], mesh_data.J_rst_xyz)
     s = mesh_data.sJ[:, 0, :].T  # (K, Nf)
 
     R = jax.nn.one_hot(mesh_data.vmap_m[:, :, 0] // K, Np, dtype=w.dtype)
-    UD = jnp.einsum("fik,fip->kfp", u_dir, R)
+    UD = jnp.einsum("fik,fip->kfp", u_bc, R)
     UD = UD * ((mesh_data.face_tag == 1) * s)[..., None]
-    UN = jnp.einsum("fik,fip->kfp", u_neu, R)
+    UN = jnp.einsum("fik,fip->kfp", u_bc, R)
     UN = UN * ((mesh_data.face_tag == 2) * s)[..., None]
 
     y = _rhs_volume_kernel(mesh_data, f).T
@@ -382,11 +384,11 @@ def _rhs_tables_kernel(mesh_data, tables, gtau, f, u_dir, u_neu):
     return y.T
 
 
-def rhs_assemble_kernel_v3(mesh_data, penalty, dims, f, u_dir, u_neu):
+def rhs_assemble_kernel_v3(mesh_data, penalty, dims, f, u_bc):
     tables = make_face_tables(mesh_data, dims)
     hinv = _hinv_kernel(mesh_data, dims.Nfp)
     gtau = penalty * (dims.N + 1) * (dims.N + 1) * hinv
-    return _rhs_tables_kernel(mesh_data, tables, gtau, f, u_dir, u_neu)
+    return _rhs_tables_kernel(mesh_data, tables, gtau, f, u_bc)
 
 
 # v4: boundary faces only, grouped by local face, one matrix product per group.
@@ -395,12 +397,12 @@ def rhs_assemble_kernel_v3(mesh_data, penalty, dims, f, u_dir, u_neu):
 def make_grouped_rhs_kernel(mesh_data, tables, dims):
     """Host-side, run once per mesh."""
     fm = jnp.asarray(mesh_data.vmap_m)[:, :, 0] // dims.K  # (Nf, Nfp)
-    boundary = jnp.isin(jnp.asarray(mesh_data.face_tag), [1, 2])  # (K, Nf)
+    boundary = jnp.isin(jnp.asarray(mesh_data.face_tag), jnp.array([1, 2]))  # (K, Nf)
     groups = [(lf, jnp.nonzero(boundary[:, lf])[0]) for lf in range(dims.Nf)]
     groups = [(lf, jnp.asarray(c)) for lf, c in groups if c.size]
 
     @jax.jit
-    def kernel(mesh_data, tables, gtau, f, u_dir, u_neu):
+    def kernel(mesh_data, tables, gtau, f, u_bc):
         Nfp = mesh_data.vmap_m.shape[1]
         w = jnp.einsum("dfk,adk->kfa", mesh_data.nxyz[:, ::Nfp, :], mesh_data.J_rst_xyz)
         y = _rhs_volume_kernel(mesh_data, f).T
@@ -408,8 +410,8 @@ def make_grouped_rhs_kernel(mesh_data, tables, dims):
 
         for lf, c in groups:
             tag = mesh_data.face_tag[c, lf][:, None]
-            uD = jnp.where(tag == 1, u_dir[lf][:, c].T, 0.0)  # (n, Nfp)
-            uN = jnp.where(tag == 2, u_neu[lf][:, c].T, 0.0)
+            uD = jnp.where(tag == 1, u_bc[lf][:, c].T, 0.0)  # (n, Nfp)
+            uN = jnp.where(tag == 2, u_bc[lf][:, c].T, 0.0)
             s = mesh_data.sJ[lf, 0, c][:, None]
 
             coef = jnp.concatenate(
@@ -431,7 +433,7 @@ def make_grouped_rhs_kernel(mesh_data, tables, dims):
 _V4_RHS_CACHE = {}
 
 
-def rhs_assemble_kernel_v4(mesh_data, penalty, dims, f, u_dir, u_neu):
+def rhs_assemble_kernel_v4(mesh_data, penalty, dims, f, u_bc):
     key = id(mesh_data)
     if key not in _V4_RHS_CACHE:
         tables = make_face_tables(mesh_data, dims)
@@ -442,7 +444,59 @@ def rhs_assemble_kernel_v4(mesh_data, penalty, dims, f, u_dir, u_neu):
     _, tables, kernel = _V4_RHS_CACHE[key]
     hinv = _hinv_kernel(mesh_data, dims.Nfp)
     gtau = penalty * (dims.N + 1) * (dims.N + 1) * hinv
-    return kernel(mesh_data, tables, gtau, f, u_dir, u_neu)
+    return kernel(mesh_data, tables, gtau, f, u_bc)
+
+
+def _apply_map(arr, mapping: dict[int, int]):
+    min_k = min(mapping)
+    max_k = max(mapping)
+    size = max_k - min_k + 1
+    if size > 1e10:
+        raise Exception("Try to use tagging with smaller numbers")
+
+    lut = jnp.full((size,), -1, dtype=jnp.int32)
+    keys = jnp.array(list(mapping.keys()), dtype=jnp.int32) - min_k
+    vals = jnp.array(list(mapping.values()), dtype=jnp.int32)
+    lut = lut.at[keys].set(vals)
+    return lut[arr - min_k]
+
+
+def _get_block_idxs(Np, cell_id1, cell_id2=None):
+    if cell_id2 is None:
+        cell_id2 = cell_id1
+
+    row_indices = jnp.arange(cell_id1 * Np, (cell_id1 + 1) * Np, dtype=jnp.int32)
+    col_indices = jnp.arange(cell_id2 * Np, (cell_id2 + 1) * Np, dtype=jnp.int32)
+    rows_grid, cols_grid = jnp.meshgrid(row_indices, col_indices, indexing="ij")
+    return rows_grid.flatten(), cols_grid.flatten()
+
+
+def assemble_stiff_from_blocks(mesh, stiff_blocks):
+    K = mesh.K
+    Np = stiff_blocks[0].shape[0]
+    n = K * Np
+
+    # stiffness
+    connectivity_edges = mesh.connectivity_edges
+    ii12, jj12 = zip(*(_get_block_idxs(Np, k1, k2) for k1, k2 in connectivity_edges))
+    ii21, jj21 = zip(*(_get_block_idxs(Np, k2, k1) for k1, k2 in connectivity_edges))
+    ii, jj = zip(*(_get_block_idxs(Np, k) for k in range(K)))
+    ii = jnp.concatenate([jnp.concatenate(ii), *ii12, *ii21])
+    jj = jnp.concatenate([jnp.concatenate(jj), *jj12, *jj21])
+    stiff_mat = scipy.sparse.coo_matrix(
+        (stiff_blocks.flatten(), (ii, jj)), shape=(n, n)
+    ).tocsr()
+    return stiff_mat
+
+
+def assemble_mass_from_blocks(mesh, mass_blocks):
+    K = mesh.K
+    Np = mass_blocks[0].shape[0]
+    ii, jj = zip(*(_get_block_idxs(Np, k) for k in range(K)))
+    ii = jnp.concatenate(ii)
+    jj = jnp.concatenate(jj)
+    n = K * Np
+    return scipy.sparse.coo_matrix((mass_blocks.flatten(), (ii, jj)), shape=(n, n))
 
 
 _KERNELS = {
@@ -469,18 +523,19 @@ class Poisson:
         self.matvec_version = matvec_version
         self._matvec = None
 
-        self.is_block_assembled = False
-        self.is_assembled_rhs = False
-        self.is_assembled = False
-        self.is_ij_assembled = False
-
         self.tau = params["penalty"]
         self.bc_tags_map = params["bc_tags"]
         self.bc_type_map = apply_bc_maps(mesh_ops, self.bc_tags_map)
+        self.bc_maps = {
+            int(tag): jnp.where(map.flatten())[0]
+            for tag, map in mesh_ops.bc_maps.items()
+        }
+
+        self.dims, self.mesh_data = mesh_ops.build_mesh_data()
+        face_tag_new = _apply_map(self.mesh_data.face_tag, self.bc_tags_map)
+        self.mesh_data = self.mesh_data._replace(face_tag=face_tag_new)
 
     def _assemble_ij(self):
-        if self.is_ij_assembled:
-            return
         connectivity_edges = self.mesh_ops.mesh.connectivity_edges
         self.ij = jnp.vstack(
             [
@@ -489,112 +544,30 @@ class Poisson:
                 connectivity_edges[:, ::-1],
             ]
         )
-        self.is_ij_assembled = True
 
     def _block_assemble(self):
-        if self.is_block_assembled:
-            return
-
         assemble_fn, _ = _KERNELS[self.version]
-        self.mass, self.stiff = assemble_fn(self.mesh_data, self.tau, self.mesh_ops)
-
+        self.mass, self.stiff = assemble_fn(self.mesh_data, self.tau, self.dims)
         self._assemble_ij()
-        self.is_block_assembled = True
-
-    @staticmethod
-    def _get_block_idxs(Np, cell_id1, cell_id2=None):
-        if cell_id2 is None:
-            cell_id2 = cell_id1
-
-        row_indices = jnp.arange(cell_id1 * Np, (cell_id1 + 1) * Np, dtype=jnp.int32)
-        col_indices = jnp.arange(cell_id2 * Np, (cell_id2 + 1) * Np, dtype=jnp.int32)
-        rows_grid, cols_grid = jnp.meshgrid(row_indices, col_indices, indexing="ij")
-        return rows_grid.flatten(), cols_grid.flatten()
-
-    @staticmethod
-    def assemble_stiff_from_blocks(mesh, stiff_blocks):
-        K = mesh.K
-        Np = stiff_blocks[0].shape[0]
-        n = K * Np
-
-        # stiffness
-        connectivity_edges = mesh.connectivity_edges
-        ii12, jj12 = zip(
-            *(Poisson._get_block_idxs(Np, k1, k2) for k1, k2 in connectivity_edges)
-        )
-        ii21, jj21 = zip(
-            *(Poisson._get_block_idxs(Np, k2, k1) for k1, k2 in connectivity_edges)
-        )
-        ii, jj = zip(*(Poisson._get_block_idxs(Np, k) for k in range(K)))
-        ii = jnp.concatenate([jnp.concatenate(ii), *ii12, *ii21])
-        jj = jnp.concatenate([jnp.concatenate(jj), *jj12, *jj21])
-        stiff_mat = scipy.sparse.coo_matrix(
-            (stiff_blocks.flatten(), (ii, jj)), shape=(n, n)
-        ).tocsr()
-        return stiff_mat
 
     def assemble(self):
-        if self.is_assembled:
-            return
-
         self._block_assemble()
+        self.mass_mat = assemble_mass_from_blocks(self.mesh_ops.mesh, self.mass)
+        self.stiff_mat = assemble_stiff_from_blocks(self.mesh_ops.mesh, self.stiff)
 
-        K = self.mesh_ops.K
-        Np = self.mesh_ops.Np
-        # mass
-        ii, jj = zip(*(self._get_block_idxs(Np, k) for k in range(K)))
-        ii = jnp.concatenate(ii)
-        jj = jnp.concatenate(jj)
-        n = K * self.mesh_ops.Np
-        self.mass_mat = scipy.sparse.coo_matrix(
-            (self.mass.flatten(), (ii, jj)), shape=(n, n)
-        )
-
-        # stiffness
-        self.stiff_mat = self.assemble_stiff_from_blocks(self.mesh_ops.mesh, self.stiff)
-
-        self.is_assembled = True
-
-    def assemble_rhs(
-        self, rhs_fn, bc_fn, force_assemble=False, force_bc_recompute=False
-    ):
-        if self.is_assembled_rhs and (not force_assemble):
-            return self.rhs
-
-        ops = self.mesh_ops
-        mesh = ops.mesh
-
-        Nfp = ops.Nfp
-        K = mesh.K
-        Nf = ops.Nf
-
-        if (not self.is_assembled_rhs) or force_bc_recompute:
-            # TODO: jit this?
-            bc_maps = {
-                int(tag): jnp.where(map.flatten())[0]
-                for tag, map in ops.bc_maps.items()
-            }
-            bc_eval = bc_fn(ops.fxyz, ops.nxyz, bc_maps)
-
-            base = jnp.zeros((Nfp * Nf, K), dtype=ops.xyz.dtype)
-
-            map_d = self.bc_type_map[BC.Dirichlet]
-            self.u_dir = base.at[map_d].set(bc_eval[map_d]).reshape(Nf, Nfp, K)
-
-            map_n = self.bc_type_map[BC.Neumann]
-            self.u_neu = base.at[map_n].set(bc_eval[map_n]).reshape(Nf, Nfp, K)
+    def assemble_rhs(self, rhs_fn, bc_fn):
+        data = self.mesh_data
+        bc_eval = bc_fn(data.fxyz, data.nxyz, self.bc_maps)
 
         _, rhs_kernel = _KERNELS[self.version]
         self.rhs = rhs_kernel(
-            self.mesh_data,
+            data,
             self.tau,
-            ops,
-            jnp.asarray(rhs_fn(ops.xyz)),
-            jnp.asarray(self.u_dir),
-            jnp.asarray(self.u_neu),
+            self.dims,
+            rhs_fn(data.xyz),
+            bc_eval.reshape((self.dims.Nf, self.dims.Nfp, self.dims.K)),
         )
 
-        self.is_assembled_rhs = True
         return self.rhs
 
     def _make_matvec(self):
@@ -605,12 +578,9 @@ class Poisson:
             d = make_matfree(mesh_data, self.tau, self.mesh_ops)
             return lambda x: matvec_free(x, d)
 
-        self._block_assemble()
-
         if self.matvec_version in ("vmap", "segment"):
             fn = matvec_vmap if self.matvec_version == "vmap" else matvec_segment
-            ij = jnp.asarray(self.ij)
-            return lambda x: fn(x, ij, self.stiff, Np)
+            return lambda x: fn(x, self.ij, self.stiff, Np)
 
         diag, neigh = to_cell_blocks(mesh_data, self.stiff)
         if self.matvec_version == "cells":
@@ -694,7 +664,7 @@ def make_matfree(mesh_data, penalty, dims):
 
     # position of each neighbor node within the neighbor's face
     pos = jnp.full((Nf, Np), -1)
-    pos[jnp.arange(Nf)[:, None], fm] = jnp.arange(Nfp)
+    pos = pos.at[jnp.arange(Nf)[:, None], fm].set(jnp.arange(Nfp))
     j = pos[g[:, :, None], fp]
     assert (j[tag == 0] >= 0).all(), "face nodes do not match"
     mapP = (n * Nf + g)[:, :, None] * Nfp + jnp.maximum(j, 0)

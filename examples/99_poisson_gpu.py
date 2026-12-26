@@ -139,7 +139,7 @@ def rhs_fn(xyz):
 
 @jax.jit
 def bc_fn(xyz, nxyz, maps):
-    bc_eval = np.zeros(xyz.shape[1:])
+    bc_eval = jnp.zeros(xyz.shape[1:])
     for bc in maps.values():
         vals = sol_fn(xyz.reshape(xyz.shape[0], -1)[:, bc])
         bc_eval = bc_eval.ravel().at[bc].set(vals).reshape(bc_eval.shape)
@@ -1203,11 +1203,26 @@ def benchmark_kernels():
     )
     # Kernels return the mass as (K, Np, Np) blocks on the diagonal
     diag_ij = np.repeat(np.arange(dims.K)[:, None], 2, axis=1)
+    pb1 = Poisson(mesh_ops, PARAMS, "v1")
+    pb2 = Poisson(mesh_ops, PARAMS, "v2")
+    pb3 = Poisson(mesh_ops, PARAMS, "v3")
+    pb4 = Poisson(mesh_ops, PARAMS, "v4")
+
+    def wrapper(pb):
+        def _do(*_):
+            pb._block_assemble()
+            return pb.mass, pb.stiff
+        return _do
+
     for fn in (
         block_assemble_kernel,
         block_assemble_kernel_v2,
         block_assemble_kernel_v3,
         block_assemble_kernel_v4,
+        wrapper(pb1),
+        wrapper(pb2),
+        wrapper(pb3),
+        wrapper(pb4),
     ):
         args = (mesh_data, PARAMS["penalty"], dims)
         times = bench(fn, *args, reps=ASSEMBLY_REPS)
@@ -1221,6 +1236,35 @@ def benchmark_kernels():
         row(fn.__name__, *map(ms, times), sci(err_s), sci(err_m), status(ok))
         if not ok:
             failures.append(fn.__name__)
+
+
+    # TODO: add a section testing the method of Poisson (pb1 to pb4)
+    # assemble_rhs(self, rhs_fn, bc_fn)
+    rhs_ref = np.asarray(reference.assemble_rhs(rhs_fn, bc_fn)).reshape(-1)
+    header(
+        f"RHS assembly (reps={2*ASSEMBLY_REPS})",
+        "first",
+        "median",
+        "mean",
+        "error",
+        "status",
+    )
+    for label, pb in (
+        ("pb1.assemble_rhs", pb1),
+        ("pb2.assemble_rhs", pb2),
+        ("pb3.assemble_rhs", pb3),
+        ("pb4.assemble_rhs", pb4),
+    ):
+        def _rhs(*_, pb=pb):
+            return pb.assemble_rhs(rhs_fn, bc_fn)
+
+        times = bench(_rhs, reps=2*ASSEMBLY_REPS)
+        rhs_val = np.asarray(_rhs()).reshape(-1)
+        err = compare(rhs_val, rhs_ref)
+        ok = passes(err, rhs_val.dtype)
+        row(label, *map(ms, times), sci(err), status(ok))
+        if not ok:
+            failures.append(label)
 
     # The block-based mat-vecs below use the blocks of the last kernel (v4)
     n_dofs = dims.K * dims.Np
@@ -1259,6 +1303,12 @@ def benchmark_kernels():
     table = make_matfree(mesh_data, PARAMS["penalty"], dims)
     run(matvec_free, x, table)
 
+
+    for label in ("vmap", "segment", "cells", "rows", "free"):
+        pb = Poisson(mesh_ops, PARAMS, matvec_version=label)
+        pb._block_assemble()
+        run(pb.matvec, x, label=f"pb.{label}")
+
     # Keep the actual v4 stiffness blocks and mesh connectivity for the
     # solver-level matrix-free / block-matvec experiments.  These are from
     # the same PyNDG problem that was checked against Poisson.assemble().
@@ -1282,6 +1332,7 @@ def benchmark_solvers(mesh_ops, problem, solver_context=None):
         "RHS assembly",
         lambda: problem.assemble_rhs(rhs_fn, bc_fn).flatten(order="F"),
     )
+    rhs = np.array(rhs)
     A = problem.stiff_mat
     M = problem.mass_mat
     u_ex = sol_fn(mesh_ops.xyz).flatten(order="F")

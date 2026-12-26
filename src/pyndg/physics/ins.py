@@ -66,7 +66,7 @@ def _setup_pressure_and_velocity(mesh_ops, params):
     vel_rhs = []
     for d in range(mesh_ops.mesh.dim):
         bc_fn = lambda *args: params["u_bc"](*args)[d]
-        vel_rhs.append(velocity_pb.assemble_rhs(zero_fn, bc_fn, force_assemble=True))
+        vel_rhs.append(velocity_pb.assemble_rhs(zero_fn, bc_fn))
     vel_rhs = jnp.stack(vel_rhs)
 
     mass = velocity_pb.mass_mat
