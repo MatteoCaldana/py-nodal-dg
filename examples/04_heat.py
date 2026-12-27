@@ -30,6 +30,8 @@ if not USE_CUDSS:
     from sksparse.cholmod import cho_factor
 
 THETA = {"cn": 0.5, "be": 1.0}
+ALPHA = 1.0
+FREQ = 1.0
 
 # Global profiler state:
 # - stack: active (key, t0) entries
@@ -118,8 +120,14 @@ def print_prof_summary() -> None:
         print(
             f"{label:<38} {v:10.4f} {excl:10.4f} {100.0 * v / total:7.1f}% {counts[key]:8d}"
         )
-        for child in children.get(key, ()):
+        kids = children.get(key, ())
+        for child in kids:
             _show(child, depth + 1)
+        if kids and excl > 0.0:
+            other_label = f"{'  ' * (depth + 1)}[[other]]"
+            print(
+                f"{other_label:<38} {excl:10.4f} {excl:10.4f} {100.0 * excl / total:7.1f}% {'':>8}"
+            )
 
     for root in roots:
         _show(root, 0)
@@ -130,8 +138,6 @@ def print_prof_summary() -> None:
 class HeatConfig:
     dim: int = 2
     degs: tuple[int, ...] = (1,)
-    freq: float = 1.0
-    alpha: float = 1.0
     t_start: float = 0.0
     t_end: float = 0.1
     dt: float = 1e-3
@@ -145,32 +151,33 @@ class HeatConfig:
 
 
 @jax.jit
-def sol_fn(xyz: jax.Array, t: float, freq: float, alpha: float) -> jax.Array:
-    """Manufactured solution of du/dt - alpha * Lap(u) = 0."""
+def sol_fn(xyz: jax.Array, t: float) -> jax.Array:
+    """Manufactured solution of du/dt - ALPHA * Lap(u) = 0."""
     dim = xyz.shape[0]
-    decay = jnp.exp(-alpha * dim * (freq * jnp.pi) ** 2 * t)
-    return decay * jnp.prod(jnp.sin(freq * jnp.pi * xyz), axis=0)
+    decay = jnp.exp(-ALPHA * dim * (FREQ * jnp.pi) ** 2 * t)
+    return decay * jnp.prod(jnp.sin(FREQ * jnp.pi * xyz), axis=0)
 
 
-def ic_fn(xyz: jax.Array, cfg: HeatConfig) -> jax.Array:
-    return sol_fn(xyz, cfg.t_start, cfg.freq, cfg.alpha)
+@jax.jit
+def ic_fn(xyz: jax.Array, t_start: float) -> jax.Array:
+    return sol_fn(xyz, t_start)
 
 
-def rhs_fn(xyz: jax.Array, t: float, cfg: HeatConfig) -> jax.Array:
-    """Source term f in du/dt - alpha * Lap(u) = f (zero for the decaying eigenmode)."""
+@jax.jit
+def rhs_fn(xyz: jax.Array, t: float) -> jax.Array:
+    """Source term f in du/dt - ALPHA * Lap(u) = f (zero for the decaying eigenmode)."""
     return jnp.zeros(xyz.shape[1:])
 
 
-@partial(jax.jit, static_argnames="cfg")
+@jax.jit
 def bc_fn(
     xyz: jax.Array,
     nxyz: jax.Array,
     maps: dict,
     t: float,
-    cfg: HeatConfig,
 ) -> jax.Array:
     idx = jnp.concatenate(list(maps.values()))
-    u = sol_fn(xyz, t, cfg.freq, cfg.alpha).ravel()
+    u = sol_fn(xyz, t).ravel()
     return jnp.zeros_like(u).at[idx].set(u[idx]).reshape(xyz.shape[1:])
 
 
@@ -225,70 +232,79 @@ def create_spd_backend(lhs: sp.spmatrix, rhs_op: sp.spmatrix):
 
 
 def solve_heat(poisson: Poisson, cfg: HeatConfig) -> jax.Array:
-    """Theta-scheme integration of M du/dt + alpha * A u = F(t).
+    """Theta-scheme integration of M du/dt + ALPHA * A u = F(t).
 
-    (M + theta dt alpha A) u^{n+1} = (M - (1 - theta) dt alpha A) u^n
+    (M + theta dt ALPHA A) u^{n+1} = (M - (1 - theta) dt ALPHA A) u^n
                                      + dt (theta F^{n+1} + (1 - theta) F^n)
     """
-    prof_start("main.solve_heat")
-    try:
-        Np = poisson.mesh_ops.Np
-        n_steps = max(1, round((cfg.t_end - cfg.t_start) / cfg.dt))
-        dt = (cfg.t_end - cfg.t_start) / n_steps  # land exactly on t_end
-        theta = cfg.theta
+    Np = poisson.mesh_ops.Np
+    n_steps = max(1, round((cfg.t_end - cfg.t_start) / cfg.dt))
+    dt = (cfg.t_end - cfg.t_start) / n_steps  # land exactly on t_end
+    theta = cfg.theta
 
-        M, A = poisson.mass_mat, cfg.alpha * poisson.stiff_mat
-        lhs = M + theta * dt * A
-        rhs_op = M - (1.0 - theta) * dt * A
+    prof_start("main.solve_heat.setup")
+    M, A = poisson.mass_mat, ALPHA * poisson.stiff_mat
+    lhs = M + theta * dt * A
+    rhs_op = M - (1.0 - theta) * dt * A
+    prof_stop("main.solve_heat.setup")
 
-        def load(t: float, prefix: str) -> jax.Array:
-            # assemble_rhs returns M f + b_D(g) for -Lap(u) = f, so scale by alpha
-            label = f"{prefix}.rhs_assembly"
-            prof_start(label)
-            out = None
-            try:
-                F = poisson.assemble_rhs(
-                    lambda x: rhs_fn(x, t, cfg) / cfg.alpha,
-                    partial(bc_fn, t=t, cfg=cfg),
-                )
-                out = cfg.alpha * to_dofs(F, Np)
-                return out
-            finally:
-                prof_stop(label, sync_obj=out)
+    prof_start("main.solve_heat.compute_u0")
+    u0 = to_dofs(ic_fn(jnp.asarray(poisson.mesh_ops.xyz), cfg.t_start), Np)
+    prof_stop("main.solve_heat.compute_u0")
 
-        u0 = to_dofs(ic_fn(jnp.asarray(poisson.mesh_ops.xyz), cfg), Np)
+    prof_start("main.solve_heat.create_solver")
+    solve, B, from_jax, to_jax = create_spd_backend(lhs, rhs_op)
+    prof_stop("main.solve_heat.create_solver")
 
-        solve, B, from_jax, to_jax = create_spd_backend(lhs, rhs_op)
+    prof_start("main.solve_heat.np_jax_transfer", u0)
+    u = from_jax(u0)
+    prof_stop("main.solve_heat.np_jax_transfer")
 
-        prof_start("main.solve_heat.np_jax_transfer", u0)
-        u = from_jax(u0)
-        prof_stop("main.solve_heat.np_jax_transfer")
+    prof_start("main.solve_heat.compute_Fold [[jitting]]")
+    prof_start("main.solve_heat.rhs_assembly")
+    F = poisson.assemble_rhs(
+        lambda x: rhs_fn(x, cfg.t_start) / ALPHA,
+        lambda *args: bc_fn(*args, cfg.t_start),
+    )
+    prof_stop("main.solve_heat.rhs_assembly", sync_obj=F)
+    prof_start("main.solve_heat.to_dof")
+    F_dof = ALPHA * to_dofs(F, Np)
+    prof_stop("main.solve_heat.to_dof", sync_obj=F_dof)
+    prof_start("main.solve_heat.to_jax")
+    F_old = from_jax(F_dof)
+    prof_stop("main.solve_heat.to_jax", sync_obj=F_old)
+    prof_stop("main.solve_heat.compute_Fold [[jitting]]")
 
-        F_old = from_jax(load(cfg.t_start, "main.solve_heat"))
+    prof_start("main.solve_heat.time_advancing")
+    for n in range(1, n_steps + 1):
+        t_new = cfg.t_start + n * dt
+        prof_start("main.solve_heat.time_advancing.rhs_assembly")
+        F = poisson.assemble_rhs(
+            lambda x: rhs_fn(x, t_new) / ALPHA,
+            lambda *args: bc_fn(*args, cfg.t_start),
+        )
+        prof_stop("main.solve_heat.time_advancing.rhs_assembly", sync_obj=F)
+        prof_start("main.solve_heat.time_advancing.to_dof")
+        F_dof = ALPHA * to_dofs(F, Np)
+        prof_stop("main.solve_heat.time_advancing.to_dof", sync_obj=F_dof)
+        prof_start("main.solve_heat.time_advancing.to_jax")
+        F_new = from_jax(F_dof)
+        prof_stop("main.solve_heat.time_advancing.to_jax", sync_obj=F_new)
 
-        prof_start("main.solve_heat.time_advancing")
-        try:
-            for n in range(1, n_steps + 1):
-                F_new = from_jax(
-                    load(cfg.t_start + n * dt, "main.solve_heat.time_advancing")
-                )
-                prof_start("main.solve_heat.time_advancing.linear_algebra")
-                rhs = B @ u + dt * (theta * F_new + (1.0 - theta) * F_old)
-                prof_stop("main.solve_heat.time_advancing.linear_algebra")
+        prof_start("main.solve_heat.time_advancing.linear_algebra")
+        rhs = B @ u + dt * (theta * F_new + (1.0 - theta) * F_old)
+        prof_stop("main.solve_heat.time_advancing.linear_algebra")
 
-                prof_start("main.solve_heat.time_advancing.linear_solver")
-                u = solve(rhs)
-                prof_stop("main.solve_heat.time_advancing.linear_solver")
-                F_old = F_new
-        finally:
-            prof_stop("main.solve_heat.time_advancing")
+        prof_start("main.solve_heat.time_advancing.linear_solver")
+        u = solve(rhs)
+        prof_stop("main.solve_heat.time_advancing.linear_solver")
+        F_old = F_new
+    prof_stop("main.solve_heat.time_advancing")
 
-        prof_start("main.solve_heat.np_jax_transfer")
-        out = to_jax(u)
-        prof_stop("main.solve_heat.np_jax_transfer", sync_obj=out)
-        return out
-    finally:
-        prof_stop("main.solve_heat")
+    prof_start("main.solve_heat.np_jax_transfer")
+    out = to_jax(u)
+    prof_stop("main.solve_heat.np_jax_transfer", sync_obj=out)
+    return out
 
 
 def build_meshes(cfg: HeatConfig) -> list[Mesh]:
@@ -318,60 +334,63 @@ def comp_convergence(table: np.ndarray, hs: list[float]) -> np.ndarray:
 def main_convergence(cfg: HeatConfig) -> None:
     prof_reset()
     prof_start("main")
-    try:
-        meshes = build_meshes(cfg)
-        params = {"penalty": cfg.penalty, "bc_tags": {1: BC.Dirichlet}}
 
-        l2_err_table = np.empty((len(meshes), len(cfg.degs)), dtype=float)
-        hs = [mesh.inradius.max() for mesh in meshes]
+    prof_start("main.build_meshes")
+    meshes = build_meshes(cfg)
+    prof_stop("main.build_meshes")
+    params = {"penalty": cfg.penalty, "bc_tags": {1: BC.Dirichlet}}
 
-        for i, mesh in enumerate(meshes):
-            for j, deg in enumerate(cfg.degs):
-                print(
-                    f"dim={cfg.dim} N={deg} h={hs[i]:.2e} dt={cfg.dt:.2e} "
-                    f"integrator={cfg.integrator} theta={cfg.theta}"
-                )
+    l2_err_table = np.empty((len(meshes), len(cfg.degs)), dtype=float)
+    hs = [mesh.inradius.max() for mesh in meshes]
 
-                prof_start("main.mesh_ops")
-                mesh_ops = MeshOps(mesh, deg)
-                poisson = Poisson(mesh_ops, params, version="v4")
-                prof_stop("main.mesh_ops")
+    for i, mesh in enumerate(meshes):
+        for j, deg in enumerate(cfg.degs):
+            print(
+                f"dim={cfg.dim} N={deg} h={hs[i]:.2e} dt={cfg.dt:.2e} "
+                f"integrator={cfg.integrator} theta={cfg.theta}"
+            )
 
-                print("Assembling...")
-                prof_start("main.assembly")
-                poisson.assemble()
-                prof_stop("main.assembly")
+            prof_start("main.mesh_ops")
+            mesh_ops = MeshOps(mesh, deg)
+            poisson = Poisson(mesh_ops, params, version="v4")
+            prof_stop("main.mesh_ops")
 
-                print("Time-stepping...")
-                uh = solve_heat(poisson, cfg)
+            print("Assembling...")
+            prof_start("main.assembly")
+            poisson.assemble()
+            prof_stop("main.assembly")
 
-                prof_start("main.error_eval")
+            print("Time-stepping...")
+            prof_start("main.solve_heat")
+            uh = solve_heat(poisson, cfg)
+            prof_stop("main.solve_heat")
 
-                def l2_norm(x: jax.Array) -> float:
-                    x = x.reshape(-1, mesh_ops.Np)
-                    return float(
-                        jnp.sqrt(jnp.einsum("ki,kij,kj->", x, poisson.mass, x))
-                    )
+            prof_start("main.error_eval")
 
-                u_exact = to_dofs(
-                    sol_fn(jnp.asarray(mesh_ops.xyz), cfg.t_end, cfg.freq, cfg.alpha),
-                    mesh_ops.Np,
-                )
-                l2_err_table[i, j] = l2_norm(uh - u_exact) / l2_norm(u_exact)
-                prof_stop("main.error_eval")
+            def l2_norm(x: jax.Array) -> float:
+                x = x.reshape(-1, mesh_ops.Np)
+                return float(jnp.sqrt(jnp.einsum("ki,kij,kj->", x, poisson.mass, x)))
 
-        print("Relative L2 error table:")
-        print(l2_err_table)
-        convergence = comp_convergence(l2_err_table, hs)
-        print("Estimated convergence rates:")
-        print(convergence)
-    finally:
-        prof_stop("main")
+            u_exact = to_dofs(
+                sol_fn(jnp.asarray(mesh_ops.xyz), cfg.t_end),
+                mesh_ops.Np,
+            )
+            l2_err_table[i, j] = l2_norm(uh - u_exact) / l2_norm(u_exact)
+            prof_stop("main.error_eval")
+
+    print("Relative L2 error table:")
+    print(l2_err_table)
+    convergence = comp_convergence(l2_err_table, hs)
+    print("Estimated convergence rates:")
+    print(convergence)
+    prof_stop("main")
 
     print_prof_summary()
 
 
 def main() -> None:
+    global FREQ
+
     # python 04_heat.py --dim 2 --deg 1 2 3 4 --ns 4 6 8 10 --dt 4e-5 --t-end 0.1 --freq 1.0
     # python 04_heat.py --dim 3 --deg 1 2 3 --ns 4 6 8 --dt 4e-5 --t-end 0.1 --freq 1.0
 
@@ -385,13 +404,14 @@ def main() -> None:
     parser.add_argument("--integrator", type=str, default="cn", choices=list(THETA))
     args = parser.parse_args()
 
+    FREQ = args.freq
+
     cfg = HeatConfig(
         dim=args.dim,
         degs=tuple(args.deg),
         dt=args.dt,
         t_end=args.t_end,
         integrator=args.integrator,
-        freq=args.freq,
         ns=tuple(args.ns),
     )
     main_convergence(cfg)
